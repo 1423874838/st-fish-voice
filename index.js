@@ -35,12 +35,28 @@ function initialize() {
         context().saveSettingsDebounced();
         ui?.saved();
     }
+    const controls = new WeakMap();
     const player = createPlayer(settings, i => {
         save();
         ui.switched(i);
         report('已使用 Key ' + (i + 1) + ' 合成语音', 'info');
-    }, report);
+    }, report, refreshClips);
     ui = settingsPanel(settings, save, player);
+    document.getElementById('fv-panel').addEventListener('close', refreshClips);
+
+    function refreshClip(button) {
+        const line = controls.get(button);
+        if (!line) return;
+        const state = player.status(line);
+        if (button.dataset.clip === state) return;
+        button.dataset.clip = state;
+        const prefix = state === 'pending' ? '正在准备语音 · ' : state === 'ready' ? '语音已就绪 · ' : '';
+        button.title = prefix + line.speaker + ' · ' + line.text;
+        button.setAttribute('aria-label', '播放或停止 ' + button.title);
+    }
+    function refreshClips() {
+        document.querySelectorAll('#chat .fv-play').forEach(refreshClip);
+    }
 
     function mountMenu() {
         for (const [location, id] of [['#extensionsMenu','fv-wand'], ['#extensions_settings','fv-settings']]) {
@@ -65,9 +81,8 @@ function initialize() {
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'fv-play';
-        const title = line.speaker + ' · ' + line.text;
-        button.title = title;
-        button.setAttribute('aria-label', '播放或停止 ' + title);
+        controls.set(button, line);
+        refreshClip(button);
         button.setAttribute('aria-pressed', 'false');
         button.dataset.state = 'idle';
         if (numbered) button.textContent = line.speaker;
@@ -162,7 +177,7 @@ function initialize() {
                 button.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); button.click(); } };
                 menu.append(button);
             }
-            const job = pending.get(message);
+            const job = pending.get(id);
             button.className = 'fv-analyze mes_button fa-solid ' + (job ? 'fa-spinner fa-spin' : 'fa-microphone-lines');
             const describe = () => {
                 const action = hasMarkers(message.mes) ? '重新分析对白' : '分析对白';
@@ -176,21 +191,39 @@ function initialize() {
         if (box) renderText(box, message);
     }
 
+    // Chat persistence can wait on unrelated writes or fail after the host has
+    // rendered our markers. Neither should block the audio queue or lock the row.
+    async function persist(ctx) {
+        try {
+            await ctx.saveChat();
+        } catch {
+            if (context().chatId === ctx.chatId) report('聊天保存失败，刷新后可能丢失本次对白标记', 'error');
+        }
+    }
+
     async function run(id, automatic) {
         const start = context();
         const message = start.chat[id];
-        if (!reply(message) || pending.has(message)) return;
-        clearTimeout(timers.get(message));
-        timers.delete(message);
-        const { mes, swipe_id } = message;
+        if (!reply(message) || pending.has(id)) return;
+        clearTimeout(timers.get(id));
+        timers.delete(id);
+        const { mes, send_date, name:author } = message;
+        const chatId = start.chatId;
+        const swipe = message.swipe_id ?? 0;
         const editing = () => !!rowFor(id)?.querySelector('.edit_textarea');
         if (editing()) return report('请先保存正在编辑的回复');
         const ctl = new AbortController();
-        const valid = expected => !ctl.signal.aborted && context().chatId === start.chatId &&
-            context().chat[id] === message && message.mes === expected && message.swipe_id === swipe_id && !editing();
+        // Hosts may replace the object and initialize swipe_id during a save.
+        // Always target the live reply, and stop on actual edits or navigation.
+        const valid = expected => {
+            const ctx = context(), current = ctx.chat[id];
+            return !ctl.signal.aborted && ctx.chatId === chatId && reply(current) &&
+                current.send_date === send_date && current.name === author &&
+                (current.swipe_id ?? 0) === swipe && current.mes === expected && !editing();
+        };
         const name = settings.presets[settings.preset].name;
-        const job = { ctl, progress:'正在分析对白（' + name + '）' };
-        pending.set(message,job);
+        const job = { ctl, progress:'正在分析对白（' + name + '）', isCurrent:() => valid(mes) };
+        pending.set(id,job);
         draw(rowFor(id));
         try {
             const source = strip(mes);
@@ -199,13 +232,15 @@ function initialize() {
             const lines = await analyze(settings.llm, messagesFor(settings, start, filtered.text), ctl.signal);
             if (!valid(mes)) return;
             const { body, accepted, skipped } = annotate(source, filtered, lines);
+            job.isCurrent = () => valid(body);
             if (body !== mes) {
                 player.stop();
-                message.mes = body;
-                if (Array.isArray(message.swipes)) message.swipes[swipe_id ?? 0] = body;
-                context().updateMessageBlock(id,message);
+                const ctx = context(), current = ctx.chat[id];
+                current.mes = body;
+                if (Array.isArray(current.swipes)) current.swipes[swipe] = body;
+                ctx.updateMessageBlock(id,current);
                 draw(rowFor(id));
-                await context().saveChat();
+                void persist(ctx);
             }
             if (!valid(body)) return;
             if (!automatic || skipped) report('预设「' + name + '」已识别 ' + accepted.length + ' 句对白' +
@@ -219,28 +254,37 @@ function initialize() {
                 try {
                     await player.clip(line);
                 } catch (err) {
-                    if (![400,404,422].includes(err.status) || !/reference|voice[_ ]?id|音色/i.test(err.message)) throw err;
+                    if (err.name === 'AbortError') throw err;
+                    const lineError = [400,404,422].includes(err.status) &&
+                        /reference|voice[_ ]?id|音色|\btext\b|文本/i.test(err.message);
+                    if (!lineError) {
+                        throw Error('预生成在第 ' + (i+1) + ' 句停止：' + err.message);
+                    }
+                    if (!failed) report('第 ' + (i+1) + ' 句预生成失败：' + err.message);
                     failed++;
                 }
             }
-            if (failed && valid(body)) report(failed + ' 句合成失败，请检查对应角色的音色 ID');
-            else if (!automatic && valid(body)) report('该层语音已就绪','success');
+            if (failed && valid(body)) report(failed + ' 句合成失败，可点击对应按钮重试');
+            else if (valid(body)) report('该层 ' + accepted.length + ' 句语音已就绪','success');
         } catch (err) {
             if (err.name !== 'AbortError' && !ctl.signal.aborted) report(err.message, 'error');
         } finally {
-            if (pending.get(message) === job) pending.delete(message);
+            if (pending.get(id) === job) pending.delete(id);
             draw(rowFor(id));
         }
     }
 
     function received(id,type) {
+        id = Number(id);
         const message = context().chat[id];
         if (!settings.autoAnalyze || !reply(message) || ['first_message','quiet','impersonate'].includes(type)) return;
-        clearTimeout(timers.get(message));
-        const swipe = message.swipe_id;
-        timers.set(message, setTimeout(() => {
-            timers.delete(message);
-            if (settings.autoAnalyze && context().chat[id] === message && message.swipe_id === swipe) run(Number(id), true);
+        clearTimeout(timers.get(id));
+        const swipe = message.swipe_id ?? 0;
+        timers.set(id, setTimeout(() => {
+            timers.delete(id);
+            const current = context().chat[id];
+            if (settings.autoAnalyze && reply(current) && (current.swipe_id ?? 0) === swipe &&
+                (current === message || current.mes === message.mes && current.send_date === message.send_date)) run(id, true);
         }, 300));
     }
     function cancelAll() {
@@ -262,13 +306,15 @@ function initialize() {
     on('APP_READY',scan);
     for (const event of ['MESSAGE_SWIPED','MESSAGE_EDITED','MESSAGE_DELETED']) {
         on(event, id => {
+            id = Number(id);
+            // A host can announce our own update as an edit.
+            if (event === 'MESSAGE_EDITED' && pending.get(id)?.isCurrent()) return;
             player.stop();
-            const m = context().chat[id];
-            pending.get(m)?.ctl.abort();
-            pending.delete(m);
-            clearTimeout(timers.get(m));
-            timers.delete(m);
-            draw(rowFor(Number(id)));
+            pending.get(id)?.ctl.abort();
+            pending.delete(id);
+            clearTimeout(timers.get(id));
+            timers.delete(id);
+            draw(rowFor(id));
         });
     }
     const observer = new MutationObserver(records => {

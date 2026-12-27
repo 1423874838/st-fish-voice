@@ -50,7 +50,7 @@ function wav(value = 0) {
         const errors=[], calls=[], prompts=[];
         page.on('pageerror', e=>{ console.error(e); errors.push(e.message); });
         const server = 'https://tavern.test';
-        let delay = false, failOnce = true, localize = false;
+        let delay = false, failOnce = true, localize = false, holdAudio;
         const previews = [], queries = [];
         await page.route('**/*',async route=>{
             const req = route.request(), url = new URL(req.url());
@@ -94,8 +94,11 @@ function wav(value = 0) {
             if (pathname==='/wallet/self/api-credit') return json({available_credit:key==='Bearer one'?0:13});
             if (pathname==='/v1/tts') {
                 calls.push({key,body:req.postDataJSON(),model:req.headers().model});
+                if (holdAudio) await holdAudio;
                 if (key==='Bearer one') return route.fulfill({status:402,body:'insufficient credit'});
                 const text = req.postDataJSON().text;
+                if (req.headers().model==='line-error-test' && text==='[温柔]早安')
+                    return route.fulfill({status:422,body:'invalid reference_id'});
                 if (text.startsWith('乙') && failOnce) {
                     failOnce = false;
                     return route.fulfill({status:503,body:'test failure'});
@@ -374,7 +377,95 @@ function wav(value = 0) {
         await click('clearLog');
         await click('showLog');
         assert.equal(await loc('#fv-log').textContent(),'暂无记录');
+        await click('close');
+
+        // Pre-generation must start from the analysis result, independently of
+        // host persistence, DOM refreshes and the auto-analysis preference.
+        localize = false;
+        await loc('#fv-wand').click();
+        await tab(5);
+        await loc('.fv-toggle input').last().check();
+        assert.equal(await loc('.fv-toggle input').first().isChecked(),false);
+        await click('close');
+        const before = calls.length;
+        await page.evaluate(()=>{
+            window.lastAudio = null;
+            const s = ctx.extensionSettings.stFishVoice;
+            Object.assign(s.fish,{keys:['two'],proxy:false,model:'preload-test'});
+            ctx.chat[1] = {mes:source};
+            ctx.updateMessageBlock(1,ctx.chat[1]);
+            ctx.saveChat = () => {
+                ctx.chat[1] = {...ctx.chat[1],swipe_id:0};
+                ctx.updateMessageBlock(1,ctx.chat[1]);
+                emit('MESSAGE_EDITED','1');
+                return new Promise(()=>{});
+            };
+        });
+        let release;
+        holdAudio = new Promise(resolve=>{ release = resolve; });
+        const firstPost = page.waitForRequest(r=>r.url().endsWith('/v1/tts') && r.method()==='POST');
+        await loc('.fv-analyze').click();
+        await firstPost;
+        assert.equal(await page.evaluate(()=>window.lastAudio),null);
+        assert.equal(await play.first().getAttribute('data-clip'),'pending');
+        await play.first().click();
+        release();
+        holdAudio = null;
+        await loc('.fv-play[data-state=playing]').waitFor();
+        await play.first().click();
+        await loc('.fv-play[data-clip=ready]').last().waitFor();
+        await loc('.fv-analyze:not(.fa-spin)').waitFor();
+        assert.equal(await loc('.fv-play[data-clip=ready]').count(),2);
+        await play.last().click();
+        await loc('.fv-play[data-state=playing]').waitFor();
+        await play.last().click();
+        assert.deepEqual(calls.slice(before).map(c=>c.body.text),['[温柔]早安','[开心]早安']);
+
+        await page.evaluate(()=>{
+            const s = ctx.extensionSettings.stFishVoice;
+            s.autoAnalyze = true;
+            s.fish.model = 'save-error-test';
+            ctx.saveChat = async () => { throw Error('save failed'); };
+            ctx.chat[1].mes = source;
+            ctx.updateMessageBlock(1,ctx.chat[1]);
+            emit('MESSAGE_RECEIVED',1,'normal');
+        });
+        await page.waitForFunction(()=>document.querySelectorAll('.fv-play[data-clip=ready]').length===2);
+        assert.equal(calls.length,before+4);
+        assert.ok(await page.evaluate(()=>alerts.some(s=>s.includes('保存失败'))));
+        await page.evaluate(()=>{
+            ctx.extensionSettings.stFishVoice.fish.model = 'history-test';
+            emit('CHAT_CHANGED');
+            ctx.updateMessageBlock(1,ctx.chat[1]);
+        });
+        await page.waitForTimeout(400);
+        assert.equal(calls.length,before+4,'viewing history should not incur costs');
+        await page.evaluate(()=>{
+            ctx.saveChat = () => {};
+            ctx.extensionSettings.stFishVoice.fish.model = 'line-error-test';
+        });
+        await loc('.fv-analyze').click();
+        await loc('.fv-play[data-clip=ready]').waitFor();
+        assert.equal(await play.last().getAttribute('data-clip'),'ready');
+        assert.equal(await play.first().getAttribute('data-clip'),'idle');
+        assert.equal(calls.length,before+6,'a bad voice should not block unrelated lines');
+
+        await page.evaluate(()=>{ ctx.extensionSettings.stFishVoice.fish.model = 'swipe-test'; });
+        holdAudio = new Promise(resolve=>{ release = resolve; });
+        const swipePost = page.waitForRequest(r=>r.url().endsWith('/v1/tts') && r.method()==='POST');
+        await loc('.fv-analyze').click();
+        await swipePost;
+        await page.evaluate(()=>{
+            ctx.chat[1] = {mes:'另一条回复',swipe_id:1};
+            ctx.updateMessageBlock(1,ctx.chat[1]);
+            emit('MESSAGE_SWIPED',1);
+        });
+        release();
+        holdAudio = null;
+        await page.waitForTimeout(350);
+        assert.equal(calls.length,before+7,'swiping during pre-generation must stop the remaining lines');
+        assert.equal(await chat(),'另一条回复');
         assert.deepEqual(errors,[]);
-        console.log('Browser OK: previews, role selection, quota recovery, failed segment retry, PCM order and duration, cache');
+        console.log('Browser OK: previews, role selection, quota recovery, segment retry, PCM order and duration, cache, manual/automatic preload, save stalls and errors, deduplication, swipe cancellation');
     } finally { await browser.close(); }
 })().catch(e=>{console.error(e);process.exitCode=1;});

@@ -43,7 +43,7 @@ async function digest(value) {
     return [...new Uint8Array(bytes)].map(x => x.toString(16).padStart(2,'0')).join('');
 }
 
-export function createPlayer(settings, onSwitch, warn) {
+export function createPlayer(settings, onSwitch, warn, onClipsChanged = () => {}) {
     const memory = new Map(), pending = new Map();
     let queue = Promise.resolve(), generation = new AbortController();
     let playing, ticket = 0, memoryBytes = 0;
@@ -86,9 +86,15 @@ export function createPlayer(settings, onSwitch, warn) {
                 const part = { ...spec, body: { ...spec.body, text } };
                 return cached(JSON.stringify(part), signal, () => send(part));
             }, rate, signal);
-        })).finally(() => { if (pending.get(key) === job) pending.delete(key); });
+        })).finally(() => {
+            if (pending.get(key) === job) {
+                pending.delete(key);
+                onClipsChanged();
+            }
+        });
         pending.set(key, job);
         queue = job.catch(() => {});
+        onClipsChanged();
         return job;
     }
 
@@ -138,15 +144,24 @@ export function createPlayer(settings, onSwitch, warn) {
         generation.abort();
         generation = new AbortController();
         pending.clear();
+        onClipsChanged();
     }
 
     return {
         play, reset, clip, stop,
+        status(line) {
+            // Incomplete settings should never prevent a button from rendering.
+            try {
+                const key = JSON.stringify(speechSpec(settings, line));
+                return memory.has(key) ? 'ready' : pending.has(key) ? 'pending' : 'idle';
+            } catch { return 'idle'; }
+        },
         stopPreview() { if (playing?.button.closest('#fv-panel')) stop(); },
         async clear() {
             reset();
             memory.clear();
             memoryBytes = 0;
+            onClipsChanged();
             if (globalThis.indexedDB) await cache('clear');
         },
     };
