@@ -1,4 +1,4 @@
-import { defaults, strip, filterBody, messagesFor, annotate, marks, hasMarkers } from './core.js';
+import { defaults, strip, withoutTalkEmo, withoutDirections, filterBody, messagesFor, annotate, marks, hasMarkers } from './core.js';
 import { analyze } from './api.js';
 import { createPlayer } from './audio.js';
 import { settingsPanel } from './settings.js';
@@ -121,7 +121,7 @@ function initialize() {
             const raw = source.slice(line.start,line.end);
             const variants = line.payload
                 ? [raw, '<i-tts>' + line.payload + '</i-tts>', '&lt;i-tts&gt;' + line.payload + '&lt;/i-tts&gt;', line.payload]
-                : [raw];
+                : [raw, withoutDirections(raw)];
             let start = -1, end;
             for (const value of variants) {
                 const index = text.indexOf(value, cursor);
@@ -226,7 +226,7 @@ function initialize() {
         pending.set(id,job);
         draw(rowFor(id));
         try {
-            const source = strip(mes);
+            const source = withoutTalkEmo(strip(mes));
             const filtered = filterBody(source, settings.rules);
             if (!filtered.text.trim()) throw Error('过滤后没有可分析的正文');
             const lines = await analyze(settings.llm, messagesFor(settings, start, filtered.text), ctl.signal);

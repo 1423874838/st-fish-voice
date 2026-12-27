@@ -130,14 +130,23 @@ export function filterBody(source, rules) {
     return { text, offsets };
 }
 
-// Escape Markdown, macro delimiters, and quote characters the host turns into <q>.
-// Leave Chinese text and emotion tags readable in the message editor.
-const protect = s => s.replace(/[^a-zA-Z0-9\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af，。！？、；：…\[\]]/gu,
-    c => '%' + c.codePointAt(0).toString(16).padStart(6, '0'));
-const restore = s => s.replace(/%([\da-f]{6})/gi, (whole, code) => parseInt(code,16) <= 0x10ffff ? String.fromCodePoint(parseInt(code,16)) : whole);
+// Decode historical FV1 escapes only for characters the old writer encoded.
+const restore = s => s.replace(/%([\da-f]{6})/gi, (whole, code) => {
+    const n = parseInt(code,16);
+    if (n > 0x10ffff) return whole;
+    const c = String.fromCodePoint(n);
+    return /[a-zA-Z0-9\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af，。！？、；：…\[\]]/u.test(c) ? whole : c;
+});
+
+// Remove only complete voice records on reanalysis. Leave examples and prose alone.
+export function withoutTalkEmo(s) {
+    return s.replace(/`{3}[\s\S]*?`{3}|`[^`\r\n]+`|<(pre|code)\b[^>]*>[\s\S]*?<\/\1>|(?:\r?\n[ \t]*)?(?:<|&lt;)Talk-Emo\s*(?:>|&gt;)[^|<>\r\n]+\|[^|<>\r\n]+\|[^<>]*?(?:<|&lt;)\/Talk-Emo\s*(?:>|&gt;)/giu,
+        (match, block) => block || match.startsWith('`') ? match : '');
+}
+
 const marker = /⟦FV1：([^⟦⟧｜\r\n]+)｜([^⟦⟧\r\n]+)⟧|(?:<|&lt;)i-tts\s*(?:>|&gt;)([^<>]*?)(?:<|&lt;)\/i-tts\s*(?:>|&gt;)/giu;
 export const hasMarkers = s => typeof s === 'string' && /⟦FV1：|(?:<|&lt;)i-tts\s*(?:>|&gt;)/iu.test(s);
-export const makeMark = ({speaker, text}) => '⟦FV1：' + protect(speaker) + '｜' + protect(text) + '⟧';
+export const makeMark = ({speaker, text}) => '⟦FV1：' + speaker + '｜' + text + '⟧';
 
 // i-tts may survive as an HTML element, an escaped string, or just its
 // pipe-delimited payload after host sanitization. Never infer a tag from pipes alone.
@@ -208,14 +217,19 @@ function locateQuote(text, quote, cursor, speech) {
     return text.indexOf(quote, cursor);
 }
 
+export const withoutDirections = s => s.replace(/<\/?(?:soft|whisper|slow|fast|emphasis)>/giu, '');
+
 export function annotate(source, filtered, lines) {
     const { text, offsets } = filtered;
     const accepted = [];
     let cursor = 0, last = 0, result = '';
     for (const item of lines) {
         if (![item?.quote, item?.speaker, item?.text].every(x => typeof x === 'string' && x.trim())) continue;
-        const quote = item.quote.trim();
-        const line = { speaker: item.speaker.trim(), text: item.text.trim() };
+        const quote = withoutTalkEmo(item.quote).trim();
+        if (!quote) continue;
+        const line = { speaker: item.speaker.trim(), text: withoutTalkEmo(item.text).trim() };
+        // Reject malformed fields instead of letting markup break the host message.
+        if (/[⟦⟧｜<>\r\n]/u.test(line.speaker) || /[⟦⟧\r\n]|<\/?[a-z!][^>]*>|\{\{/iu.test(withoutDirections(line.text)) || line.speaker.includes('{{')) continue;
         const spoken = line.text.replace(/\[[^\[\]\r\n]*\]|<\/?[^<>]+>/gu,'').trim();
         if (!spoken || hasMarkers(line.text) || line.speaker.length > 128) continue;
         const start = locateQuote(text, quote, cursor, line.text);

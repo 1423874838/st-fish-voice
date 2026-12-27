@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { defaults, filterBody, annotate, strip, marks, makeMark, parseLines, readPreset, messagesFor } from '../core.js';
+import { defaults, withoutTalkEmo, filterBody, annotate, strip, marks, makeMark, parseLines, readPreset, messagesFor } from '../core.js';
 import { endpoint, listModels, wallet, speechSpec, synthesize, searchVoices, getVoice, analyze, readLogs, clearLogs } from '../api.js';
 import { splitSpeech } from '../speech.js';
 
@@ -81,12 +81,25 @@ test('preserves original offsets across multiple regex exclusions and repeated s
     assert.equal(strip(body),src);
     assert.equal(annotate(strip(body),filtered,[line,line]).body,body);
 });
-test('marker round trip escapes HTML, quotes, separators, markdown, macros and newlines', () => {
-    const item = {speaker:'O\'Neil｜⟧', text:'[轻声]“<br> {{char}} %000041\n⭐️ _x_ ”'};
-    const encoded = makeMark(item);
-    assert.doesNotMatch(encoded, /[<{}_"\n]/);
-    assert.deepEqual(marks(encoded),[{start:0,end:encoded.length,...item}]);
-    assert.equal(strip('“ok”'+encoded+'⟦别人的标记⟧'),'“ok”⟦别人的标记⟧');
+test('FV1 preserves readable tags and still reads legacy escapes', () => {
+    const item = {speaker:"O'Neil", text:'[soft, teasing]はい！ 50% ⭐️ _x_ %000041'};
+    const raw = makeMark(item);
+    assert.equal(raw,"⟦FV1：O'Neil｜[soft, teasing]はい！ 50% ⭐️ _x_ %000041⟧");
+    assert.deepEqual(marks(raw),[{start:0,end:raw.length,...item}]);
+    assert.equal(marks('⟦FV1：愛音｜[soft%00002c%000020teasing]はい⟧')[0].text,'[soft, teasing]はい');
+    assert.equal(strip('“ok”'+raw+'⟦别人的标记⟧'),'“ok”⟦别人的标记⟧');
+});
+
+test('reanalysis drops Talk-Emo from the source and returned speech', () => {
+    const tag = '<Talk-Emo>千早爱音|ja|"[happy]はい"</Talk-Emo>';
+    const src = '【千早爱音】好啦【/千早爱音】';
+    const raw = src+'⟦FV1：千早爱音｜はい⟧\n'+tag;
+    const clean = withoutTalkEmo(strip(raw));
+    assert.equal(clean,src);
+    assert.equal(withoutTalkEmo(src+tag.replaceAll('<','&lt;').replaceAll('>','&gt;')),src);
+    assert.equal(withoutTalkEmo('`'+tag+'`'),'`'+tag+'`');
+    const result = annotate(clean,filterBody(clean,[]),[{quote:src,speaker:'千早爱音',text:'[soft, teasing]はい\n'+tag}]);
+    assert.equal(result.body,src+'⟦FV1：千早爱音｜[soft, teasing]はい⟧');
 });
 test('translated speech and inner thoughts keep the original anchors and Fish directions', () => {
     const src = '真好。她说：“早上好！”\n<ta_inner> 真好。 </ta_inner>她笑了。';
