@@ -1,5 +1,5 @@
 import { parseLines, voiceFor } from './core.js';
-import { limit } from './speech.js';
+import { limit, correctPronunciation } from './speech.js';
 
 export function endpoint(base, path, fish = false) {
     let url;
@@ -193,7 +193,7 @@ export function speechSpec(settings, line, referenceId) {
     if (!model) throw Error('请设置 Fish Audio 模型');
     const id = referenceId ?? voiceFor(settings, line.speaker);
     const body = {
-        text: line.text, format: f.format, latency: f.latency, normalize: f.normalize,
+        text: correctPronunciation(line.text, settings.pronunciations), format: f.format, latency: f.latency, normalize: f.normalize,
         chunk_length: f.chunk_length, temperature: f.temperature, top_p: f.top_p,
         repetition_penalty: f.repetition_penalty,
     };

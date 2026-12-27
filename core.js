@@ -28,7 +28,7 @@ export function defaults() {
             speed: 1, volume: 0, normalize: true, chunk_length: 300,
             temperature: 0.7, top_p: 0.7, repetition_penalty: 1.2,
         },
-        voices: [], presets: [defaultPreset()], preset: 0,
+        voices: [], pronunciations: [], presets: [defaultPreset()], preset: 0,
         rules: [
             { name: '隐藏思考过程', enabled: true, pattern: '<(think|thinking|reasoning)\\b[^>]*>[\\s\\S]*?<\\/\\1\\s*>', flags: 'gi' },
             { name: '忽略代码块', enabled: true, pattern: '\x60{3}[\\s\\S]*?\x60{3}', flags: 'g' },

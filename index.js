@@ -30,6 +30,7 @@ function initialize() {
     const initial = defaults();
     if (globalThis.__TAURITAVERN__) initial.fish.proxy = true;
     const settings = ctx.extensionSettings.stFishVoice ??= initial;
+    settings.pronunciations ??= [];
     let ui;
     function save() {
         context().saveSettingsDebounced();

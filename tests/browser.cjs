@@ -125,6 +125,17 @@ function wav(value = 0) {
         await click('models');
         await loc('.fv-content select').selectOption('second');
         await screenshot('desktop');
+        await tab(6);
+        await click('reading');
+        await loc('article input[placeholder="千早爱音"]').fill('愛音');
+        await loc('article input[placeholder="ちはや あのん"]').fill('あのん');
+        await tab(0);
+        await tab(6);
+        await loc('#fv-sample').fill('[happy]愛音です！');
+        await click('previewReading');
+        assert.equal(await loc('#fv-output').textContent(),'[happy]あのんです！');
+        await click('remove');
+        assert.equal(await page.evaluate(()=>ctx.extensionSettings.stFishVoice.pronunciations.length),0);
         await tab(1);
         await keys.first().fill('old');
         await loc('input[type=url]').fill('https://fish.test/relay');

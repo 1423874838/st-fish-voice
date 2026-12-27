@@ -1,3 +1,4 @@
+import { correctPronunciation } from './speech.js';
 import { defaultPreset, readPreset, filterBody, presetMessages } from './core.js';
 import { listModels, wallet, searchVoices, getVoice, readLogs, clearLogs } from './api.js';
 
@@ -8,8 +9,10 @@ const tabs = [
     ['预设', 'layer-group', '启用的条目将按顺序发送，最后附上过滤后的正文。'],
     ['正则', 'filter', '按顺序剔除无需分析的文本，聊天原文会保留。'],
     ['其他设置', 'sliders', '决定何时调用服务，管理本机的语音缓存。'],
+    ['读音修正', 'book', '仅在生成音频时替换台词中的词语，聊天原文和配音标记保持不变。'],
 ];
 const paths = {
+    book:'M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5Q17 3 12 6v14',
     search:'M18 10a8 8 0 1 1-16 0 8 8 0 1 1 16 0m-2 6 6 6',
     play:'M6 4l13 8-13 8Z',
     back:'M20 12H4m7-7-7 7 7 7',
@@ -60,9 +63,9 @@ export function settingsPanel(settings, save, player) {
     const panel = $('.fv-content');
     const balances = new Map();
     let tab = 0, models = [], statusTimer, switchTimer, fetching = false;
-    const { llm, fish, voices, rules, presets } = settings;
+    const { llm, fish, voices, rules, presets, pronunciations } = settings;
     const preset = () => presets[settings.preset];
-    const items = () => [null, fish.keys, voices, preset().entries, rules][tab];
+    const items = () => [null, fish.keys, voices, preset().entries, rules, null, pronunciations][tab];
     const status = (msg, bad = false) => {
         const box = $('.fv-status');
         box.textContent = msg;
@@ -254,6 +257,16 @@ export function settingsPanel(settings, save, player) {
                 btn('preview','预览过滤结果','filter') + '<pre id="fv-output" hidden></pre>');
         }
 
+        function readings() {
+            return section('词语与读音', note('按原文匹配，区分大小写。优先匹配长词，同名词使用第一条启用的读音。空白条目会跳过。') +
+                pronunciations.map((entry,i) => card(
+                    row(toggle(entry,'enabled','启用') + order(i,pronunciations.length)) +
+                    grid(input(entry,'word','原词','千早爱音') + input(entry,'reading','替换读音','ちはや あのん')),i)).join('') +
+                btn('reading','添加条目','plus',true)) +
+                section('本地测试', '<label>测试台词<textarea rows="3" id="fv-sample" placeholder="[happy]千早爱音です！"></textarea></label>' +
+                    btn('previewReading','预览修正结果','eye') + '<pre id="fv-output" hidden></pre>');
+        }
+
         function other() {
             return section('自动化', toggle(settings,'autoAnalyze','正文自动分析','新回复完成后自动发送给副 API。关闭后可用楼层右上角的麦克风手动分析。') +
                 toggle(settings,'autoAudio','语音自动生成','用 FV 手动或自动分析成功后，立即逐句生成，不自动播放。转圈表示准备中，绿色表示已就绪。关闭后首次点击时生成。') +
@@ -261,7 +274,7 @@ export function settingsPanel(settings, save, player) {
                 section('本地音频', note('重复播放优先复用本机缓存。缓存最多保留 160 条、共 100 MB。清除后再次生成可能产生费用。') + btn('clear','清除音频缓存','trash-can'));
         }
 
-        panel.innerHTML = `<h2>${tabs[tab][0]}</h2>${note(tabs[tab][2])}` + [analysis,sound,roles,prompts,regexes,other][tab]();
+        panel.innerHTML = `<h2>${tabs[tab][0]}</h2>${note(tabs[tab][2])}` + [analysis,sound,roles,prompts,regexes,other,readings][tab]();
         dialog.querySelectorAll('[data-tab]').forEach(b => b.setAttribute('aria-current', String(+b.dataset.tab === tab)));
         for (const el of panel.querySelectorAll('[data-field]')) {
             const { obj, key, redraw } = bindings[el.dataset.field];
@@ -460,6 +473,7 @@ export function settingsPanel(settings, save, player) {
             case 'export': return download();
             case 'import': return $('#fv-import').click();
             case 'entry': list.push({ name:'新条目', role:'system', enabled:true, content:'' }); break;
+            case 'reading': list.push({word:'', reading:'', enabled:true}); break;
             case 'rule': list.push({ name:'新规则', flags:'g', enabled:true, pattern:'' }); break;
             case 'remove':
                 if (tab===3 && list.length === 1) throw Error('预设至少需要一条指令');
@@ -475,9 +489,11 @@ export function settingsPanel(settings, save, player) {
                 list.splice(dest,0,...list.splice(i,1));
                 break;
             }
+            case 'previewReading':
             case 'preview': {
                 const out = $('#fv-output');
-                out.textContent = filterBody($('#fv-sample').value, rules).text || '（空）';
+                const sample = $('#fv-sample').value;
+                out.textContent = (action === 'previewReading' ? correctPronunciation(sample, pronunciations) : filterBody(sample, rules).text) || '（空）';
                 out.hidden = false;
                 return;
             }
@@ -491,7 +507,7 @@ export function settingsPanel(settings, save, player) {
         }
         save();
         layout();
-        if (['voice','rule','entry','key'].includes(action)) {
+        if (['voice','rule','entry','key','reading'].includes(action)) {
             const cards = panel.querySelectorAll('article');
             cards[cards.length-1]?.querySelector('input:not([type=checkbox])')?.focus();
         }

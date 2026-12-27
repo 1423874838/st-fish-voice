@@ -1,3 +1,4 @@
+import { createPlayer } from '../audio.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { defaults, withoutTalkEmo, filterBody, annotate, strip, marks, makeMark, parseLines, readPreset, messagesFor } from '../core.js';
@@ -271,4 +272,41 @@ test('Fish proxy mode remains independent of the secondary API', async t => {
     assert.equal(a.headers['X-CSRF-Token'],'token');
     assert.equal(b.headers['X-CSRF-Token'],undefined);
     assert.equal(b.credentials,'omit');
+});
+
+test('pronunciations use longest literal once and skip directions, empty and disabled rules', () => {
+    const s = defaults();
+    const line = {speaker:'愛音', text:'[soft, teasing]<soft>千早愛音、愛音、愛音</soft>[break]soft A+B a+b'};
+    s.pronunciations = [
+        {word:'千早',reading:'ちはや'}, {word:'千早愛音',reading:'ちはや あのん'},
+        {word:'愛音',reading:'skip',enabled:false}, {word:'愛音',reading:'あのん'},
+        {word:'愛音',reading:'second'}, {word:'あのん',reading:'nested'},
+        {word:'soft',reading:'優しく'}, {word:'break',reading:'休'},
+        {word:'A+B',reading:'$&'}, {word:'',reading:'x'}, {word:'、',reading:' '},
+    ];
+    assert.equal(speechSpec(s,line).body.text,'[soft, teasing]<soft>ちはや あのん、あのん、あのん</soft>[break]優しく $& a+b');
+    delete s.pronunciations;
+    assert.equal(speechSpec(s,line).body.text,line.text);
+});
+
+test('audio cache follows edited readings and reuses original on removal', async t => {
+    const s = defaults(), calls = [];
+    s.fish.keys = ['test'];
+    const line = Object.freeze({speaker:'愛音',text:'[happy]愛音です！'});
+    t.mock.method(globalThis,'fetch',async (url,opts) => {
+        calls.push(JSON.parse(opts.body).text);
+        return new Response(new Uint8Array([1]),{headers:{'Content-Type':'audio/mpeg'}});
+    });
+    const player = createPlayer(s);
+    await player.clip(line);
+    s.pronunciations.push({word:'愛音',reading:'あのん'});
+    assert.equal(player.status(line),'idle');
+    await player.clip(line);
+    await player.clip(line);
+    s.pronunciations[0].reading = 'アノン';
+    await player.clip(line);
+    s.pronunciations.pop();
+    assert.equal(player.status(line),'ready');
+    await player.clip(line);
+    assert.deepEqual(calls,[line.text,'[happy]あのんです！','[happy]アノンです！']);
 });
