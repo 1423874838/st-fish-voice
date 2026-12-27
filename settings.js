@@ -1,5 +1,5 @@
 import { defaultPreset, readPreset, filterBody } from './core.js';
-import { listModels, wallet, searchVoices, getVoice } from './api.js';
+import { listModels, wallet, searchVoices, getVoice, readLogs, clearLogs } from './api.js';
 
 const tabs = [
     ['副 API', 'plug', '连接兼容 OpenAI 对话补全的服务，识别说话人和语气。'],
@@ -184,7 +184,10 @@ export function settingsPanel(settings, save, player) {
                 row(input(llm,'model','模型','选择或手动填写模型 ID','text','list="fv-models"') +
                 `<datalist id="fv-models">${choices(models)}</datalist>` + btn('models', fetching ? '读取中…' : '获取模型','rotate',true)) +
                 (models.length ? select(llm,'model','可用模型', [['','请选择'], ...models]) : '') +
-                secretNote + via(llm)) +
+                secretNote + note('模型列表与正文分析均通过酒馆对话补全后端发送。后端日志可能包含预设、正文和回复。')) +
+                section('副 API 日志', note('仅在本页内存中保留最近一次分析和模型查询。展开后可查看发送的消息与模型原始回答。') +
+                    row(btn('showLog','查看日志','eye') + btn('clearLog','清除','trash-can')) +
+                    '<pre hidden id="fv-log"></pre>') +
                 section('对话补全', grid(number(llm,'temperature','温度',0,2,0.05) + number(llm,'maxTokens','输出上限 · Tokens',1,131072)) +
                 note('地址请包含所需的 /v1 等前缀。每次只发送当前楼层正文、人物名称和启用的预设。'));
         }
@@ -235,7 +238,7 @@ export function settingsPanel(settings, save, player) {
                     row(toggle(entry,'enabled','启用') + order(i,p.entries.length)) +
                     row(input(entry,'name','条目名称') + select(entry,'role','角色',[['system','系统'],['user','用户'],['assistant','助手']])) +
                     `<label>内容<textarea rows="5" ${bind(entry,'content')}></textarea></label>`,i)).join('') +
-                    btn('entry','添加条目','plus',true) + note('保留 lines 数组及 quote、speaker、text 三个字段。插件会校验台词与原文是否一致。'));
+                    btn('entry','添加条目','plus',true) + note('quote 用原文定位，speaker 选择音色，text 用于朗读，可按预设翻译和添加语气标签。'));
         }
 
         function regexes() {
@@ -387,6 +390,22 @@ export function settingsPanel(settings, save, player) {
                 return;
             }
             case 'models': return getModels();
+            case 'showLog': {
+                const out = $('#fv-log');
+                out.textContent = readLogs().map(log => [
+                    log.time + ' · POST ' + log.path,
+                    [log.model,log.status,log.ms != null ? log.ms + ' ms' : ''].filter(Boolean).join(' · '),
+                    log.input && '发送的消息\n' + log.input,
+                    log.output != null && '模型原始回答\n' + log.output,
+                ].filter(Boolean).join('\n\n')).join('\n\n────────\n\n') || '暂无记录';
+                out.hidden = false;
+                return;
+            }
+            case 'clearLog':
+                clearLogs();
+                $('#fv-log').textContent = '';
+                $('#fv-log').hidden = true;
+                return;
             case 'library': return openLibrary(voiceTarget(i));
             case 'search': return search();
             case 'prev': return search(library.page-1);
@@ -498,6 +517,11 @@ export function settingsPanel(settings, save, player) {
         panel.replaceChildren();
     });
     return {
+        clearLog() {
+            clearLogs();
+            const log = $('#fv-log');
+            if (log) { log.textContent = ''; log.hidden = true; }
+        },
         open() { layout(); dialog.showModal(); },
         saved() {
             $('.fv-saved').textContent = '已保存';

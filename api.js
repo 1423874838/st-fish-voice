@@ -17,12 +17,12 @@ function serviceError(status, detail, key) {
     return Object.assign(Error('HTTP ' + status + ' · ' + message), { quota, status });
 }
 
-async function request(config, url, key, { body, model, signal, timeout = 90000 } = {}) {
-    const headers = {};
+async function request(config, url, key, { body, model, signal, timeout = 90000, backend = false } = {}) {
+    const headers = backend ? { ...globalThis.SillyTavern.getContext().getRequestHeaders() } : {};
     if (body) headers['Content-Type'] = 'application/json';
-    if (key) headers.Authorization = 'Bearer ' + key;
+    if (key && !backend) headers.Authorization = 'Bearer ' + key;
     if (model) headers.model = model;
-    if (config.proxy) {
+    if (!backend && config.proxy) {
         const local = globalThis.SillyTavern.getContext().getRequestHeaders();
         headers['X-CSRF-Token'] = local['X-CSRF-Token'];
         url = '/proxy/' + encodeURIComponent(url);
@@ -35,21 +35,28 @@ async function request(config, url, key, { body, model, signal, timeout = 90000 
         if (signal?.aborted) ctl.abort();
         const response = await fetch(url, {
             method: body ? 'POST' : 'GET', headers, body: body && JSON.stringify(body),
-            credentials: config.proxy ? 'same-origin' : 'omit', redirect: 'error', signal: ctl.signal,
+            credentials: backend || config.proxy ? 'same-origin' : 'omit', redirect: 'error', signal: ctl.signal,
         });
         const type = response.headers.get('content-type') || '';
         if (!response.ok || /html/i.test(type) || (model && /json|text\//i.test(type))) {
             const raw = await response.text();
             throw serviceError(response.status, /html/i.test(type) ? '返回网页，请检查接口路径或酒馆代理设置' : raw || response.statusText, key);
         }
-        if (!model) return await response.json();
+        if (!model) {
+            const result = await response.json();
+            if (backend && result?.error) {
+                const message = result.error.message || result.message || (typeof result.error === 'string' && result.error);
+                throw Error(String(message || '酒馆后端请求失败，请检查后端日志').replaceAll(key || '\0','***').slice(0,240));
+            }
+            return result;
+        }
         const blob = await response.blob();
         if (!blob.size) throw Error('Fish Audio 返回了空音频');
         return blob;
     } catch (err) {
         if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
         if (ctl.signal.aborted) throw Error('请求超时，请稍后重试');
-        if (err instanceof TypeError) throw Error('连接失败，请检查地址、网络、跨域限制与代理设置');
+        if (err instanceof TypeError) throw Error(backend ? '无法连接酒馆对话补全后端' : '连接失败，请检查地址、网络、跨域限制与代理设置');
         if (err instanceof SyntaxError) throw Error('接口未返回 JSON，请检查 Base URL');
         throw err;
     } finally {
@@ -58,12 +65,54 @@ async function request(config, url, key, { body, model, signal, timeout = 90000 
     }
 }
 
-export async function listModels(config) {
-    const result = await request(config, endpoint(config.base, '/models'), config.key.trim(), { timeout: 20000 });
+// Keep only the last operation of each kind in this tab. Never log the wire
+// envelope: it contains the secondary endpoint credential.
+const recent = new Map();
+export function clearLogs() { recent.clear(); }
+export function readLogs() { return [...recent.values()].reverse(); }
+
+async function tavern(config, action, params, signal, decode) {
+    const key = config.key.trim();
+    const path = '/api/backends/chat-completions/' + action;
+    const clean = s => String(s).replaceAll(key || '\0', '***');
+    const log = { time:new Date().toLocaleTimeString(), path, model:clean(params.model || ''), status:'请求中' };
+    recent.delete(action);
+    recent.set(action,log);
+    const start = Date.now();
+    try {
+        const base = endpoint(config.base,'');
+        if (params.messages) log.input = clean(JSON.stringify(params.messages, null, 2));
+        // The OpenAI-compatible reverse proxy is scoped to this request. It
+        // avoids reading, replacing or falling back to the main connection key.
+        const body = { chat_completion_source:'openai', reverse_proxy:base, proxy_password:key, ...params };
+        const result = await request(config, path, key, {
+            backend:true, body, signal, timeout:action === 'status' ? 20000 : 150000,
+        });
+        if (action === 'generate') {
+            const raw = result?.choices?.[0]?.message?.content;
+            if (typeof raw === 'string') log.output = clean(raw);
+        }
+        const values = decode(result);
+        log.status = action === 'status' ? '取得 ' + values.length + ' 个模型' : '收到 ' + values.length + ' 条对白';
+        return values;
+    } catch (err) {
+        log.status = clean(err.message);
+        throw err;
+    } finally {
+        log.ms = Date.now()-start;
+        console.info('[Fish Voice]', path, log.ms + ' ms', '请求结束');
+    }
+}
+
+function modelIds(result) {
     const values = result?.data ?? result?.models ?? result;
     const models = Array.isArray(values) ? values.map(x => typeof x === 'string' ? x : x?.id).filter(Boolean) : [];
     if (!models.length) throw Error('未获取到模型，请手动填写模型 ID');
     return [...new Set(models)].sort();
+}
+
+export function listModels(config) {
+    return tavern(config, 'status', {}, undefined, modelIds);
 }
 
 function voiceInfo(item) {
@@ -112,10 +161,11 @@ export async function getVoice(fish, id, signal) {
 export async function analyze(config, messages, signal) {
     if (!config.model.trim()) throw Error('请先在副 API 中选择模型');
     const body = { model: config.model.trim(), messages, stream: false, temperature: config.temperature, max_tokens: config.maxTokens };
-    const result = await request(config, endpoint(config.base, '/chat/completions'), config.key.trim(), { body, signal, timeout: 150000 });
-    const message = result?.choices?.[0]?.message?.content;
-    if (typeof message !== 'string') throw Error('未收到副 API 的对话补全内容');
-    return parseLines(message);
+    return tavern(config, 'generate', body, signal, result => {
+        const message = result?.choices?.[0]?.message?.content;
+        if (typeof message !== 'string') throw Error('未收到副 API 的对话补全内容');
+        return parseLines(message);
+    });
 }
 
 export async function wallet(fish, key) {

@@ -5,7 +5,7 @@ export const limit = 500;
 function* units(text) {
     const segmenter = typeof Intl.Segmenter === 'function'
         ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
-    for (const [i,part] of text.split(/(\[[^\[\]\r\n]+\])/u).entries()) {
+    for (const [i,part] of text.split(/(\[[^\[\]\r\n]+\]|<\/?(?:soft|whisper|slow|fast|emphasis)>)/iu).entries()) {
         if (i % 2) yield part;
         else if (segmenter) {
             for (const unit of segmenter.segment(part)) yield unit.segment;
@@ -13,17 +13,51 @@ function* units(text) {
     }
 }
 
+// A cut inside a paired direction must close it in the outgoing request and
+// reopen it in the next one. Both sets of tags count towards the 500 limit.
+function scopes(tokens) {
+    const stack = [];
+    const at = [{prefix:'',suffix:''}];
+    for (const token of tokens) {
+        const tag = token.match(/^<(\/?)([a-z]+)>$/i);
+        if (!tag) {
+            at.push(at[at.length-1]);
+            continue;
+        }
+        if (tag[1]) {
+            if (stack.pop() !== tag[2]) throw Error('朗读文本中的语气标签没有正确配对');
+        } else {
+            stack.push(tag[2]);
+        }
+        at.push({
+            prefix:stack.map(name => '<'+name+'>').join(''),
+            suffix:[...stack].reverse().map(name => '</'+name+'>').join(''),
+        });
+    }
+    if (stack.length) throw Error('朗读文本中有未闭合的语气标签');
+    return at;
+}
+
 export function splitSpeech(text) {
     if (text.length <= limit) return [text];
     const parts = [];
     const tokens = [...units(text)];
+    const at = scopes(tokens);
     for (let start = 0; start < tokens.length;) {
-        let end = start, used = 0, sentence = 0, clause = 0, space = 0, last = 0;
+        let end = start, used = at[start].prefix.length, sentence = 0, clause = 0, space = 0, last = 0;
         let hasWords = false;
-        while (end < tokens.length && used + tokens[end].length <= limit) {
+        while (end < tokens.length && used + tokens[end].length + at[end+1].suffix.length <= limit) {
             const token = tokens[end++];
             used += token.length;
             if (token.startsWith('[') && token.endsWith(']')) continue;
+            if (at[end] !== at[end-1]) {
+                if (token.startsWith('</') && hasWords) {
+                    if (sentence && sentence === end-1) sentence = end;
+                    if (clause && clause === end-1) clause = end;
+                    last = end;
+                }
+                continue;
+            }
             if (token.trim()) hasWords = true;
             if (!hasWords) continue;
             last = end;
@@ -37,12 +71,12 @@ export function splitSpeech(text) {
         if (!cut || cut <= start || !hasWords) throw Error('有无法在 500 字符内单独合成的长标签或空白，请缩短后重试');
         // Avoid sending just punctuation after an unbroken sentence of exactly 500 units.
         if (cut - start > 1 && cut === end && /^[。！？.!?，,]/u.test(tokens[cut] || '') &&
-            !/^[。！？.!?，,]/u.test(tokens[cut-1])) {
+            !/^[。！？.!?，,]/u.test(tokens[cut-1]) && at[cut] === at[cut-1]) {
             let before = cut-1;
-            while (before > start && tokens[before-1].startsWith('[')) before--;
+            while (before > start && /^(?:\[|<[a-z])/i.test(tokens[before-1])) before--;
             if (before > start) cut = before;
         }
-        parts.push(tokens.slice(start,cut).join(''));
+        parts.push(at[start].prefix + tokens.slice(start,cut).join('') + at[cut].suffix);
         start = cut;
     }
     return parts;

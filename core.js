@@ -20,7 +20,7 @@ export function defaultPreset() {
 
 export function defaults() {
     return {
-        llm: { base: '', key: '', model: '', proxy: false, temperature: 0.2, maxTokens: 4096 },
+        llm: { base: '', key: '', model: '', temperature: 0.2, maxTokens: 4096 },
         fish: {
             base: 'https://api.fish.audio', keys: [''], active: 0, proxy: false,
             model: 's3-pro', defaultVoice: '', format: 'mp3', mp3_bitrate: 128,
@@ -85,23 +85,79 @@ export function filterBody(source, rules) {
 const protect = s => s.replace(/[^a-zA-Z0-9\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af，。！？、；：…\[\]]/gu,
     c => '%' + c.codePointAt(0).toString(16).padStart(6, '0'));
 const restore = s => s.replace(/%([\da-f]{6})/gi, (whole, code) => parseInt(code,16) <= 0x10ffff ? String.fromCodePoint(parseInt(code,16)) : whole);
-const marker = /⟦FV1：([^⟦⟧｜\r\n]+)｜([^⟦⟧\r\n]+)⟧/gu;
-export const strip = s => s.replace(marker, '');
+const marker = /⟦FV1：([^⟦⟧｜\r\n]+)｜([^⟦⟧\r\n]+)⟧|(?:<|&lt;)i-tts\s*(?:>|&gt;)([^<>]*?)(?:<|&lt;)\/i-tts\s*(?:>|&gt;)/giu;
+export const hasMarkers = s => typeof s === 'string' && /⟦FV1：|(?:<|&lt;)i-tts\s*(?:>|&gt;)/iu.test(s);
 export const makeMark = ({speaker, text}) => '⟦FV1：' + protect(speaker) + '｜' + protect(text) + '⟧';
-export const marks = s => Array.from(s.matchAll(marker), m => ({
-    start: m.index, end: m.index + m[0].length, speaker: restore(m[1]), text: restore(m[2]),
-}));
+
+// i-tts may survive as an HTML element, an escaped string, or just its
+// pipe-delimited payload after host sanitization. Never infer a tag from pipes alone.
+function sharedLine(payload) {
+    const fields = payload.split('|');
+    if (fields.length < 3) return null;
+    const speaker = fields.shift().trim();
+    const emotion = fields.shift().trim();
+    const speech = fields.join('|').trim();
+    if (!speaker || !speech || speaker.length > 128 || /[\r\n]/.test(speaker + emotion)) return null;
+    const tag = !emotion || emotion.startsWith('[') ? emotion : '[' + emotion + ']';
+    const text = speech.startsWith(tag) ? speech : tag + speech;
+    return { speaker, text, payload, quote:speech.replace(/\[[^\[\]\r\n]{1,64}\]/gu, '').trim() };
+}
+
+export function marks(s) {
+    const lines = [];
+    const examples = Array.from(s.matchAll(/`{3}[\s\S]*?`{3}|`[^`\r\n]+`|<pre\b[^>]*>[\s\S]*?<\/pre>|<code\b[^>]*>[\s\S]*?<\/code>/gi));
+    for (const m of s.matchAll(marker)) {
+        if (m[3] !== undefined && examples.some(x => x.index <= m.index && m.index < x.index+x[0].length)) continue;
+        const line = m[3] === undefined ? { speaker:restore(m[1]), text:restore(m[2]) } : sharedLine(m[3]);
+        if (line) lines.push({start:m.index, end:m.index + m[0].length, ...line});
+    }
+    return lines;
+}
+
+export function strip(s) {
+    let pos = 0, clean = '';
+    for (const line of marks(s)) {
+        clean += s.slice(pos,line.start);
+        // A tag may be the only copy of the dialogue. Preserve the words in
+        // that case, but never send an appended duplicate back to the model.
+        if (line.payload && !/(?:[”」』»"＂’]|<\/ta_inner\s*>)[ \t]*$/iu.test(clean) && !clean.trimEnd().endsWith(line.quote)) {
+            clean += line.quote;
+        }
+        pos = line.end;
+    }
+    return clean + s.slice(pos);
+}
 
 export function parseLines(raw) {
-    const json = raw.trim().replace(/^`{3}(?:json)?\s*/i,'').replace(/\s*`{3}$/, '');
+    const json = raw.trim().replace(/^`{3}(?:json|xml|html)?\s*/i,'').replace(/\s*`{3}$/, '');
     let result;
-    try { result = JSON.parse(json); } catch { throw Error('副 API 未返回完整 JSON，请检查输出格式或提高输出上限'); }
+    try { result = JSON.parse(json); } catch {
+        // Accept tag-based completions only through the normal source validation.
+        // Never try to salvage an incomplete JSON response or persist model HTML.
+        if (!/^[{\[]/.test(json) && hasMarkers(json)) {
+            const lines = marks(json).filter(line => line.payload);
+            if (lines.length) return lines.map(({quote,speaker,text}) => ({quote,speaker,text}));
+        }
+        throw Error('副 API 未返回完整 JSON，请检查输出格式或提高输出上限');
+    }
     const lines = Array.isArray(result) ? result : result?.lines;
     if (!Array.isArray(lines)) throw Error('副 API 缺少 lines 数组，请检查输出格式');
     return lines;
 }
 
-const comparable = str => str.replace(/[\s“”‘’「」『』"'«»＂*_]/gu, '');
+// The source quote anchors the button. Only the separate speech field goes
+// to Fish, so a localization preset can change language and prosody freely.
+function locateQuote(text, quote, cursor, speech) {
+    if (/\[inner (?:voice|monologue)\]/iu.test(speech)) {
+        const inner = /<ta_inner\b[^>]*>([\s\S]*?)<\/ta_inner\s*>/giu;
+        inner.lastIndex = cursor;
+        for (const match of text.matchAll(inner)) {
+            if (match[1].trim() === quote) return match.index + match[0].indexOf('>') + 1 + match[1].indexOf(quote);
+        }
+    }
+    return text.indexOf(quote, cursor);
+}
+
 export function annotate(source, filtered, lines) {
     const { text, offsets } = filtered;
     const accepted = [];
@@ -110,14 +166,19 @@ export function annotate(source, filtered, lines) {
         if (![item?.quote, item?.speaker, item?.text].every(x => typeof x === 'string' && x.trim())) continue;
         const quote = item.quote.trim();
         const line = { speaker: item.speaker.trim(), text: item.text.trim() };
-        const plain = comparable(line.text.replace(/\[[^\[\]\r\n]{1,64}\]/gu, ''));
-        if (!plain || plain !== comparable(quote) || line.speaker.length > 128 || line.text.length > quote.length * 2 + 120) continue;
-        const start = text.indexOf(quote, cursor);
+        const spoken = line.text.replace(/\[[^\[\]\r\n]*\]|<\/?[^<>]+>/gu,'').trim();
+        if (!spoken || hasMarkers(line.text) || line.speaker.length > 128) continue;
+        const start = locateQuote(text, quote, cursor, line.text);
         if (start < 0) continue;
         cursor = start + quote.length;
         // Some models omit outer quotes. Place the control after the closing glyph.
         if (cursor < text.length && start && ['“”','「」','『』','«»','""','‘’','＂＂'].includes(text[start-1] + text[cursor])) cursor++;
-        const end = offsets[cursor - 1] + 1;
+        let end = offsets[cursor - 1] + 1;
+        const closing = source.slice(end).match(/^\s*<\/ta_inner\s*>/iu);
+        if (closing) {
+            end += closing[0].length;
+            while (cursor < offsets.length && offsets[cursor] < end) cursor++;
+        }
         result += source.slice(last, end) + makeMark(line);
         last = end;
         accepted.push(line);

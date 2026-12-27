@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { defaults, filterBody, annotate, strip, marks, makeMark, parseLines, readPreset, messagesFor } from '../core.js';
-import { endpoint, listModels, wallet, speechSpec, synthesize, searchVoices, getVoice } from '../api.js';
+import { endpoint, listModels, wallet, speechSpec, synthesize, searchVoices, getVoice, analyze, readLogs, clearLogs } from '../api.js';
 import { splitSpeech } from '../speech.js';
 
 test('500 includes tags, splits at complete sentences and preserves closing quotes', () => {
@@ -47,6 +47,29 @@ test('public library uses configured endpoint and active key, filters private it
 });
 
 const line = { quote:'“走吧。”', text:'[急切]走吧。', speaker:'小雨' };
+test('reads shared voice markers without losing source text or stacking emotion tags', () => {
+    const raw = '<i-tts>alice|warm and teasing|また明日ね～</i-tts>';
+    const src = '「また明日ね～」';
+    const escaped = raw.replaceAll('<','&lt;').replaceAll('>','&gt;');
+    for (const marker of [raw,escaped]) {
+        const [v] = marks(src+marker);
+        assert.equal(v.speaker,'alice');
+        assert.equal(v.text,'[warm and teasing]また明日ね～');
+        assert.equal(strip(src+marker),src);
+        assert.equal(strip(marker),'また明日ね～');
+        const result = annotate(src,filterBody(src,[]),parseLines(marker));
+        assert.equal(result.body,src+makeMark(v));
+        assert.equal(strip(result.body),src);
+    }
+    assert.equal(marks('<i-tts>a|[calm]|[calm]hi|there</i-tts>')[0].text,'[calm]hi|there');
+    assert.equal(marks('not|an|annotation').length,0);
+    assert.equal(strip('<code>'+raw+'</code>'),'<code>'+raw+'</code>');
+    assert.equal(strip('<ta_inner>明天见</ta_inner>'+raw),'<ta_inner>明天见</ta_inner>');
+    assert.equal(strip('```\n'+raw+'\n```'),'```\n'+raw+'\n```');
+    assert.equal(strip('<i-tts>missing</i-tts>'),'<i-tts>missing</i-tts>');
+    assert.throws(()=>parseLines('{"lines":[{"text":"'+raw));
+    assert.throws(()=>annotate('unrelated',filterBody('unrelated',[]),parseLines(raw)));
+});
 test('preserves original offsets across multiple regex exclusions and repeated speech', () => {
     const src = '<think>“走吧。”</think>👋“走吧。”\n她说“走吧。”';
     const settings = defaults();
@@ -65,6 +88,23 @@ test('marker round trip escapes HTML, quotes, separators, markdown, macros and n
     assert.deepEqual(marks(encoded),[{start:0,end:encoded.length,...item}]);
     assert.equal(strip('“ok”'+encoded+'⟦别人的标记⟧'),'“ok”⟦别人的标记⟧');
 });
+test('translated speech and inner thoughts keep the original anchors and Fish directions', () => {
+    const src = '真好。她说：“早上好！”\n<ta_inner> 真好。 </ta_inner>她笑了。';
+    const lines = [
+        {quote:'“早上好！”',speaker:'明',text:'[warm and gentle]おはよう！'},
+        {quote:'真好。',speaker:'明',text:'[inner voice][whispering][relaxed]<soft>よかったね。</soft>'},
+    ];
+    const result = annotate(src,filterBody(src,[]),lines);
+    assert.equal(strip(result.body),src);
+    assert.ok(result.body.includes('</ta_inner>'+makeMark(lines[1])+'她笑了。'));
+    assert.deepEqual(marks(result.body).map(x=>x.text),lines.map(x=>x.text));
+    const text = '[soft tone]<slow><emphasis>'+'あ'.repeat(1050)+'</emphasis></slow>';
+    const parts = splitSpeech(text);
+    assert.ok(parts.length >= 3);
+    assert.ok(parts.every(p=>p.length<=500 && /<slow><emphasis>あ+<\/emphasis><\/slow>$/.test(p)));
+    assert.equal(parts.join('').replaceAll('</emphasis></slow><slow><emphasis>',''),text);
+});
+
 test('unquoted source, mismatch, empty result and partial acceptance', () => {
     const src = '她说「走吧。」';
     const f = filterBody(src,[]);
@@ -73,7 +113,8 @@ test('unquoted source, mismatch, empty result and partial acceptance', () => {
     const partial = annotate(src,f,[line,{...line,quote:'走吧。'}]);
     assert.equal(partial.body,src+makeMark(line));
     assert.equal(partial.skipped,1);
-    assert.throws(() => annotate(src,f,[{...line,quote:'走吧。',text:'不要走。'}]));
+    assert.throws(() => annotate(src,f,[{...line,quote:'走吧。',text:'[soft tone]'}]));
+    assert.throws(() => annotate(src,f,[{...line,quote:'没说过的话。',text:'こんにちは。'}]));
     assert.throws(() => filterBody(src,[{pattern:'(',flags:'gi',enabled:true}]));
 });
 test('parses fenced JSON, limits preset import to known fields, no keys in prompt', () => {
@@ -125,28 +166,52 @@ test('no rotation on rate limits or invalid authentication, stop after exhaustio
     assert.equal(mock.mock.callCount(),4);
     assert.equal(s.fish.active,0);
 });
-test('model list and wallet tolerate a missing package endpoint', async t => {
+test('wallet tolerates a missing package endpoint', async t => {
     t.mock.method(globalThis,'fetch',async url => {
         if (url.endsWith('/package')) return new Response('missing',{status:404});
-        if (url.endsWith('/models')) return Response.json({data:[{id:'B'},{id:'A'}]});
         return Response.json({available_credit:'0.00', package_credit:0, balance_status:'empty'});
     });
     const s = defaults();
-    assert.deepEqual(await listModels({...s.llm,base:'https://example.com/v1'}),['A','B']);
     assert.match(await wallet(s.fish,'key'),/0.00.*已用尽/);
 });
 
-test('proxy uses encoded path and local CSRF header, direct requests omit it', async t => {
+test('model list and generation always use the host endpoints, including legacy proxy settings', async t => {
     globalThis.SillyTavern = { getContext: () => ({ getRequestHeaders: () => ({'X-CSRF-Token':'test-token'}) }) };
     t.after(()=>delete globalThis.SillyTavern);
     const config = { ...defaults().llm, base:'https://host.test/v1', key:'mykey', proxy:true };
-    const mock = t.mock.method(globalThis,'fetch',async () => Response.json({data:[{id:'demo'}]}));
-    await listModels(config);
-    await listModels({...config,proxy:false});
+    const mock = t.mock.method(globalThis,'fetch',async url => url.endsWith('/status')
+        ? Response.json({data:[{id:'B'},{id:'A'}]})
+        : Response.json({choices:[{message:{content:'{"lines":[]}'}}]}));
+    assert.deepEqual(await listModels(config),['A','B']);
+    const messages = [{role:'user',content:'mykey'}];
+    assert.deepEqual(await analyze({...config,model:'demo',proxy:false},messages),[]);
+    assert.deepEqual(mock.mock.calls.map(c=>c.arguments[0]),['/api/backends/chat-completions/status','/api/backends/chat-completions/generate']);
+    for (const c of mock.mock.calls) {
+        const opts = c.arguments[1], body = JSON.parse(opts.body);
+        assert.equal(opts.headers['X-CSRF-Token'],'test-token');
+        assert.equal(opts.headers.Authorization,undefined);
+        assert.equal(opts.credentials,'same-origin');
+        assert.equal(body.chat_completion_source,'openai');
+        assert.equal(body.reverse_proxy,config.base);
+        assert.equal(body.proxy_password,config.key);
+    }
+    assert.doesNotMatch(JSON.stringify(readLogs()),/mykey|test-token|proxy_password/);
+    mock.mock.mockImplementation(async()=>Response.json({error:{message:'wrong mykey'}}));
+    await assert.rejects(listModels(config),/wrong \*\*\*/);
+    assert.equal(mock.mock.callCount(),3);
+    clearLogs();
+    assert.deepEqual(readLogs(),[]);
+});
+
+test('Fish proxy mode remains independent of the secondary API', async t => {
+    globalThis.SillyTavern = { getContext: () => ({ getRequestHeaders: () => ({'X-CSRF-Token':'token'}) }) };
+    t.after(()=>delete globalThis.SillyTavern);
+    const mock = t.mock.method(globalThis,'fetch',async () => Response.json({items:[]}));
+    const config = { ...defaults().fish, keys:['fishkey'] };
+    for (const proxy of [true,false]) await searchVoices({...config,proxy},{page:1,title:''});
     const [[proxy,a],[direct,b]] = mock.mock.calls.map(c => c.arguments);
     assert.equal(proxy,'/proxy/' + encodeURIComponent(direct));
-    assert.equal(a.headers['X-CSRF-Token'],'test-token');
-    assert.equal(a.headers.Authorization,'Bearer mykey');
+    assert.equal(a.headers['X-CSRF-Token'],'token');
     assert.equal(b.headers['X-CSRF-Token'],undefined);
     assert.equal(b.credentials,'omit');
 });

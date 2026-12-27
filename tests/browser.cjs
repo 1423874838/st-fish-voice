@@ -18,6 +18,7 @@ window.toastr = new Proxy({}, {get(){return msg=>alerts.push(msg)}});
 window.emit = (name,...args)=>handlers[name]?.(...args);
 const source = '<think>“早安”</think>小雨说：“早安” 他回答：“早安”';
 window.ctx = { chatId:'mychat',name1:'我',name2:'小雨',
+    getRequestHeaders(){return {'X-CSRF-Token':'local-session','Content-Type':'application/json'};},
     chat:[{is_user:true,mes:'我'},{mes:source,swipe_id:0,swipes:[source,'other']}],
     eventSource:{on(name,fn){handlers[name]=fn}}, eventTypes:new Proxy({},{get:(obj,key)=>key}),
     extensionSettings:{},saveSettingsDebounced(){},saveChat(){ saved++ },
@@ -49,7 +50,7 @@ function wav(value = 0) {
         const errors=[], calls=[], prompts=[];
         page.on('pageerror', e=>{ console.error(e); errors.push(e.message); });
         const server = 'https://tavern.test';
-        let delay = false, failOnce = true;
+        let delay = false, failOnce = true, localize = false;
         const previews = [], queries = [];
         await page.route('**/*',async route=>{
             const req = route.request(), url = new URL(req.url());
@@ -71,11 +72,22 @@ function wav(value = 0) {
                 previews.push(key);
                 return route.fulfill({contentType:'audio/wav',body:wav()});
             }
-            if (pathname==='/v1/models') return json({data:[{id:'first'},{id:'second'}]});
-            if (pathname==='/v1/chat/completions') {
+            if (pathname.startsWith('/api/backends/chat-completions/')) {
+                assert.equal(url.origin,server);
+                assert.equal(req.method(),'POST');
+                assert.equal(key,undefined);
+                assert.equal(req.headers()['x-csrf-token'],'local-session');
+                assert.equal(req.postDataJSON().reverse_proxy,'https://model.test/v1');
+                assert.equal(req.postDataJSON().chat_completion_source,'openai');
+            }
+            if (pathname==='/api/backends/chat-completions/status') return json({data:[{id:'first'},{id:'second'}]});
+            if (pathname==='/api/backends/chat-completions/generate') {
                 prompts.push(req.postDataJSON());
                 if (delay) await new Promise(resolve=>setTimeout(resolve,450));
-                const lines = [{quote:'“早安”',speaker:'小雨',text:'[温柔]早安'},{quote:'“早安”',speaker:'小明',text:'[开心]早安'}];
+                const lines = localize ? [
+                    {quote:'“早安”',speaker:'小雨',text:'[happy]おはよう。'},
+                    {quote:'天气真好。',speaker:'小雨',text:'[inner voice][soft tone]<soft>いい天気だね。</soft>'}
+                ] : [{quote:'“早安”',speaker:'小雨',text:'[温柔]早安'},{quote:'“早安”',speaker:'小明',text:'[开心]早安'}];
                 return json({choices:[{message:{content:JSON.stringify({lines})}}]});
             }
             if (pathname==='/wallet/self/package') return json({balance:5,total:10});
@@ -191,6 +203,7 @@ function wav(value = 0) {
         assert.equal(await play.count(),2);
         assert.equal(await loc('.mes_text q + .fv-play').count(),2);
         assert.equal(prompts[0].model,'second');
+        assert.equal(prompts[0].proxy_password,'modelkey');
         assert.ok(!prompts[0].messages.at(-1).content.includes('think'));
         assert.equal(calls.length,0);
         await play.first().click();
@@ -240,7 +253,7 @@ function wav(value = 0) {
         await page.addInitScript(()=>{window.__TAURITAVERN__ = {};});
         await page.reload();
         await loc('#fv-wand').click();
-        assert.equal(await loc('.fv-toggle input').isChecked(),true);
+        assert.equal(await loc('.fv-toggle input').count(),0);
         await tab(1);
         assert.equal(await loc('.fv-toggle input').first().isChecked(),true);
         await click('close');
@@ -293,6 +306,74 @@ function wav(value = 0) {
         await click('back');
         await page.waitForFunction(()=>lastAudio.paused);
         assert.deepEqual(await page.evaluate(()=>alerts),['HTTP 503 · test failure']);
+        await click('close');
+        const phrase = 'また明日ね～';
+        for (const mode of ['text','html','sanitized','escaped','split']) {
+            await page.evaluate(({mode,phrase})=>{
+                const el = document.querySelector('[mesid="1"] .mes_text');
+                const payload='小雨|warm and teasing|'+phrase;
+                const tag='<i-tts>'+payload+'</i-tts>';
+                const quote='「'+phrase+'」';
+                ctx.chat[1].mes=quote+tag+'。';
+                if (mode==='text') el.textContent=ctx.chat[1].mes;
+                if (mode==='html') el.innerHTML=ctx.chat[1].mes;
+                if (mode==='sanitized') el.textContent=quote+payload+'。';
+                if (mode==='escaped') el.textContent=quote+tag.replaceAll('<','&lt;').replaceAll('>','&gt;')+'。';
+                if (mode==='split') el.innerHTML=quote+payload.replace('warm','<em>warm</em>')+'。';
+            },{mode,phrase});
+            await play.waitFor();
+            assert.equal(await play.count(),1);
+            assert.equal(await loc('[mesid="1"] .mes_text').textContent(),'「'+phrase+'」。');
+            assert.equal(await play.getAttribute('title'),'小雨 · [warm and teasing]'+phrase);
+            assert.ok((await chat()).includes('<i-tts>'),'viewing a tagged message must not edit chat history');
+        }
+        await play.click();
+        await loc('.fv-play[data-state=playing]').waitFor();
+        assert.equal(calls.at(-1).body.reference_id,'rain-voice');
+        assert.equal(calls.at(-1).body.text,'[warm and teasing]'+phrase);
+        await play.click();
+        delay = false;
+        await page.evaluate(()=>{
+            const s=ctx.extensionSettings.stFishVoice;
+            Object.assign(s.llm,{base:'https://model.test/v1',proxy:false,model:'first'});
+            s.presets.push({name:'自选预设',entries:[{role:'system',enabled:true,content:'custom instruction'}]});
+            s.preset=1;
+            ctx.chat[1].mes='“早安”<i-tts>小雨|happy|早安</i-tts>“早安”<i-tts>小明|calm|早安</i-tts>';
+            ctx.updateMessageBlock(1,ctx.chat[1]);
+        });
+        assert.equal(await play.count(),2);
+        assert.match(await loc('.fv-analyze').getAttribute('title'),/Fish Voice.*重新分析对白.*自选预设/);
+        await loc('.fv-analyze').click();
+        await page.waitForFunction(()=>ctx.chat[1].mes.includes('FV1'));
+        assert.equal(prompts.at(-1).messages[0].content,'custom instruction');
+        assert.equal(JSON.parse(prompts.at(-1).messages.at(-1).content).正文,'“早安”“早安”');
+        assert.equal(await play.count(),2);
+        assert.doesNotMatch(await chat(),/i-tts/);
+        localize = true;
+        await page.evaluate(()=>{
+            ctx.extensionSettings.stFishVoice.llm.key='test-secret';
+            ctx.chat[1].mes='她说：“早安”<ta_inner>天气真好。</ta_inner>';
+            ctx.updateMessageBlock(1,ctx.chat[1]);
+        });
+        await loc('.fv-analyze').click();
+        await page.waitForFunction(()=>ctx.chat[1].mes.includes('</ta_inner>⟦FV1：'));
+        assert.equal(await play.count(),2);
+        assert.equal(await play.last().getAttribute('title'),'小雨 · [inner voice][soft tone]<soft>いい天気だね。</soft>');
+        await play.last().click();
+        await loc('.fv-play[data-state=playing]').waitFor();
+        assert.equal(calls.at(-1).body.text,'[inner voice][soft tone]<soft>いい天気だね。</soft>');
+        await play.last().click();
+        await loc('#fv-wand').click();
+        await tab(0);
+        await click('showLog');
+        const log = await loc('#fv-log').textContent();
+        assert.match(log,/custom instruction/);
+        assert.match(log,/いい天気だね/);
+        assert.doesNotMatch(log,/test-secret|proxy_password|local-session/);
+        await screenshot('backend-log');
+        await click('clearLog');
+        await click('showLog');
+        assert.equal(await loc('#fv-log').textContent(),'暂无记录');
         assert.deepEqual(errors,[]);
         console.log('Browser OK: previews, role selection, quota recovery, failed segment retry, PCM order and duration, cache');
     } finally { await browser.close(); }

@@ -1,3 +1,4 @@
 .preview/
+.codex-attachments/
 dist/
 node_modules/

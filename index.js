@@ -1,4 +1,4 @@
-import { defaults, strip, filterBody, messagesFor, annotate, marks } from './core.js';
+import { defaults, strip, filterBody, messagesFor, annotate, marks, hasMarkers } from './core.js';
 import { analyze } from './api.js';
 import { createPlayer } from './audio.js';
 import { settingsPanel } from './settings.js';
@@ -6,7 +6,7 @@ import { settingsPanel } from './settings.js';
 const context = () => globalThis.SillyTavern.getContext();
 const reply = m => m && !m.is_user && !m.is_system && typeof m.mes === 'string';
 const report = (msg, kind = 'warning') => {
-    if (globalThis.toastr) globalThis.toastr[kind](msg, '对白配音', { escapeHtml: true });
+    if (globalThis.toastr) globalThis.toastr[kind](msg, 'Fish Voice · 对白配音', { escapeHtml: true });
     else console.warn('[Fish Voice]', msg);
 };
 
@@ -14,7 +14,7 @@ const report = (msg, kind = 'warning') => {
 globalThis.stFishVoiceStripMarkers = chat => {
     const live = new Set(context().chat);
     chat.forEach((message, index) => {
-        if (!reply(message) || !message.mes.includes('⟦FV1：')) return;
+        if (!reply(message) || !(hasMarkers(message.mes) || hasMarkers(message.original_mes))) return;
         if (live.has(message)) {
             if (chat === context().chat) return;
             message = chat[index] = { ...message };
@@ -28,7 +28,7 @@ function initialize() {
     if (document.getElementById('fv-panel')) return;
     const ctx = context();
     const initial = defaults();
-    if (globalThis.__TAURITAVERN__) initial.fish.proxy = initial.llm.proxy = true;
+    if (globalThis.__TAURITAVERN__) initial.fish.proxy = true;
     const settings = ctx.extensionSettings.stFishVoice ??= initial;
     let ui;
     function save() {
@@ -80,34 +80,65 @@ function initialize() {
     }
 
     function renderText(box, message) {
-        if (box.querySelector('textarea, .edit_textarea') || !message.mes.includes('⟦FV1：')) return;
-        if (typeof message.extra?.display_text === 'string' && !message.extra.display_text.includes('⟦FV1：')) {
-            if (!box.querySelector('.fv-translated')) {
-                const group = document.createElement('div');
-                group.className = 'fv-translated';
-                for (const line of marks(message.mes)) group.append(playControl(line, true));
-                box.append(group);
-            }
-            return;
-        }
-        // Only change marker text nodes. Leave host formatting, widgets and existing listeners intact.
-        const walker = document.createTreeWalker(box, NodeFilter.SHOW_TEXT);
+        const display = message.extra?.display_text;
+        const source = hasMarkers(display) ? display : message.mes;
+        if (!hasMarkers(source) || box.querySelector('textarea, .edit_textarea')) return;
+        const lines = marks(source);
+        if (!lines.length) return;
+
+        // Form a text index across inline markup without rebuilding the host's HTML.
+        // A sentinel prevents a match from crossing another control or a code block.
         const nodes = [];
+        let text = '';
+        const walker = document.createTreeWalker(box, NodeFilter.SHOW_TEXT);
         while (walker.nextNode()) {
             const node = walker.currentNode;
-            if (node.data.includes('⟦FV1：') && !node.parentElement.closest('button,textarea,style,script')) nodes.push(node);
-        }
-        for (const node of nodes) {
-            const lines = marks(node.data);
-            if (!lines.length) continue;
-            const fragment = document.createDocumentFragment();
-            let pos = 0;
-            for (const line of lines) {
-                fragment.append(node.data.slice(pos,line.start), playControl(line));
-                pos = line.end;
+            if (node.parentElement.closest('button,textarea,style,script,pre,code,.sttts-utterance')) {
+                text += '\0';
+                continue;
             }
-            fragment.append(node.data.slice(pos));
-            node.replaceWith(fragment);
+            nodes.push({node, offset:text.length});
+            text += node.data;
+        }
+        const matches = [];
+        let cursor = 0;
+        for (const line of lines) {
+            const raw = source.slice(line.start,line.end);
+            const variants = line.payload
+                ? [raw, '<i-tts>' + line.payload + '</i-tts>', '&lt;i-tts&gt;' + line.payload + '&lt;/i-tts&gt;', line.payload]
+                : [raw];
+            let start = -1, end;
+            for (const value of variants) {
+                const index = text.indexOf(value, cursor);
+                if (index >= 0 && (start < 0 || index < start)) {
+                    start = index;
+                    end = index + value.length;
+                }
+            }
+            if (start < 0) continue;
+            matches.push({start,end,line});
+            cursor = end;
+        }
+        // Work backwards to preserve earlier offsets even in a shared text node.
+        for (const {start,end,line} of matches.reverse()) {
+            const a = nodes.find(x => x.offset + x.node.length > start);
+            const b = nodes.find(x => x.offset + x.node.length >= end);
+            const range = document.createRange();
+            range.setStart(a.node,start-a.offset);
+            range.setEnd(b.node,end-b.offset);
+            const control = playControl(line);
+            const element = a.node.parentElement.closest('i-tts');
+            if (element && element.contains(b.node) && element.textContent === line.payload) element.replaceWith(control);
+            else {
+                range.deleteContents();
+                range.insertNode(control);
+            }
+        }
+        if (!matches.length && !box.querySelector('.fv-play,.sttts-play,pre,code')) {
+            const group = document.createElement('div');
+            group.className = 'fv-translated';
+            for (const line of lines) group.append(playControl(line, true));
+            box.append(group);
         }
     }
 
@@ -121,6 +152,7 @@ function initialize() {
         if (menu) {
             if (!button) {
                 button = document.createElement('div');
+                button.dataset.fvLabel = 'FV';
                 button.tabIndex = 0;
                 button.setAttribute('role','button');
                 button.onclick = e => {
@@ -132,8 +164,13 @@ function initialize() {
             }
             const job = pending.get(message);
             button.className = 'fv-analyze mes_button fa-solid ' + (job ? 'fa-spinner fa-spin' : 'fa-microphone-lines');
-            button.title = job ? job.progress : message.mes.includes('⟦FV1：') ? '重新分析对白' : '分析对白';
-            button.setAttribute('aria-label',button.title);
+            const describe = () => {
+                const action = hasMarkers(message.mes) ? '重新分析对白' : '分析对白';
+                button.title = 'Fish Voice · ' + (job ? job.progress : action + '（' + settings.presets[settings.preset].name + '）');
+                button.setAttribute('aria-label',button.title);
+            };
+            button.onmouseenter = button.onfocus = describe;
+            describe();
         }
         const box = row.querySelector('.mes_text');
         if (box) renderText(box, message);
@@ -151,7 +188,8 @@ function initialize() {
         const ctl = new AbortController();
         const valid = expected => !ctl.signal.aborted && context().chatId === start.chatId &&
             context().chat[id] === message && message.mes === expected && message.swipe_id === swipe_id && !editing();
-        const job = { ctl, progress:'正在分析对白' };
+        const name = settings.presets[settings.preset].name;
+        const job = { ctl, progress:'正在分析对白（' + name + '）' };
         pending.set(message,job);
         draw(rowFor(id));
         try {
@@ -170,7 +208,7 @@ function initialize() {
                 await context().saveChat();
             }
             if (!valid(body)) return;
-            if (!automatic || skipped) report('已识别 ' + accepted.length + ' 句对白' +
+            if (!automatic || skipped) report('预设「' + name + '」已识别 ' + accepted.length + ' 句对白' +
                 (skipped ? '，跳过 ' + skipped + ' 条无法匹配的结果' : ''), skipped ? 'warning' : 'info');
             if (!settings.autoAudio || !accepted.length) return;
             let failed = 0;
@@ -220,7 +258,7 @@ function initialize() {
     const events = ctx.eventTypes ?? ctx.event_types;
     const on = (key, fn) => { if (events[key]) ctx.eventSource.on(events[key],fn); };
     on('MESSAGE_RECEIVED',received);
-    on('CHAT_CHANGED', () => { cancelAll(); scan(); });
+    on('CHAT_CHANGED', () => { cancelAll(); ui.clearLog(); scan(); });
     on('APP_READY',scan);
     for (const event of ['MESSAGE_SWIPED','MESSAGE_EDITED','MESSAGE_DELETED']) {
         on(event, id => {
