@@ -31,6 +31,7 @@ function initialize() {
     if (globalThis.__TAURITAVERN__) initial.fish.proxy = true;
     const settings = ctx.extensionSettings.stFishVoice ??= initial;
     settings.pronunciations ??= [];
+    settings.fish.concurrency ??= 1;
     let ui;
     function save() {
         context().saveSettingsDebounced();
@@ -283,24 +284,39 @@ function initialize() {
             if (!automatic || skipped) report('预设「' + name + '」已识别 ' + accepted.length + ' 句对白' +
                 (skipped ? '，跳过 ' + skipped + ' 条无法匹配的结果' : ''), skipped ? 'warning' : 'info');
             if (!settings.autoAudio || !accepted.length) return;
-            let failed = 0;
-            for (const [i,line] of accepted.entries()) {
-                if (!valid(body) || !settings.autoAudio) return;
-                job.progress = '生成语音 ' + (i+1) + ' / ' + accepted.length;
+            const limit = Math.min(5, Math.max(1, Math.floor(Number(settings.fish?.concurrency)) || 1));
+            let failed = 0, completed = 0, nextIndex = 0, fatal = null;
+            const updateProgress = () => {
+                job.progress = '生成语音 ' + Math.min(completed + 1, accepted.length) + ' / ' + accepted.length;
                 draw(rowFor(id));
-                try {
-                    await player.clip(line);
-                } catch (err) {
-                    if (err.name === 'AbortError') throw err;
-                    const lineError = [400,404,422].includes(err.status) &&
-                        /reference|voice[_ ]?id|音色|\btext\b|文本/i.test(err.message);
-                    if (!lineError) {
-                        throw Error('预生成在第 ' + (i+1) + ' 句停止：' + err.message);
+            };
+            updateProgress();
+            const worker = async () => {
+                while (!fatal) {
+                    if (!valid(body) || !settings.autoAudio) return;
+                    const i = nextIndex++;
+                    if (i >= accepted.length) return;
+                    try {
+                        await player.clip(accepted[i]);
+                        completed++;
+                        if (!fatal && valid(body)) updateProgress();
+                    } catch (err) {
+                        if (err.name === 'AbortError') return;
+                        const lineError = [400,404,422].includes(err.status) &&
+                            /reference|voice[_ ]?id|音色|\btext\b|文本/i.test(err.message);
+                        if (!lineError) {
+                            if (!fatal) fatal = Error('预生成在第 ' + (i+1) + ' 句停止：' + err.message);
+                            return;
+                        }
+                        if (!failed) report('第 ' + (i+1) + ' 句预生成失败：' + err.message);
+                        failed++;
+                        completed++;
+                        if (!fatal && valid(body)) updateProgress();
                     }
-                    if (!failed) report('第 ' + (i+1) + ' 句预生成失败：' + err.message);
-                    failed++;
                 }
-            }
+            };
+            await Promise.all(Array.from({ length: Math.min(limit, accepted.length) }, worker));
+            if (fatal) throw fatal;
             if (failed && valid(body)) report(failed + ' 句合成失败，可点击对应按钮重试');
             else if (valid(body)) report('该层 ' + accepted.length + ' 句语音已就绪','success');
         } catch (err) {

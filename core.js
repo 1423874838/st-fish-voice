@@ -26,7 +26,7 @@ export function defaults() {
             model: 's3-pro', defaultVoice: '', format: 'mp3', mp3_bitrate: 128,
             opus_bitrate: 32000, sample_rate: 0, latency: 'normal', language: '',
             speed: 1, volume: 0, normalize: true, chunk_length: 300,
-            temperature: 0.7, top_p: 0.7, repetition_penalty: 1.2,
+            temperature: 0.7, top_p: 0.7, repetition_penalty: 1.2, concurrency: 1,
         },
         voices: [], pronunciations: [], presets: [defaultPreset()], preset: 0,
         rules: [

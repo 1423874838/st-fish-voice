@@ -393,3 +393,40 @@ test('audio cache survives reload via ArrayBuffer IDB storage, works without cry
         Object.defineProperty(globalThis, 'crypto', { value: origCrypto, configurable: true });
     }
 });
+
+test('audio clip concurrency defaults to 1, respects configured value, and clamps at 5', async t => {
+    let inFlight = 0, maxInFlight = 0;
+    t.mock.method(globalThis, 'fetch', async () => {
+        inFlight++;
+        if (inFlight > maxInFlight) maxInFlight = inFlight;
+        await new Promise(r => setTimeout(r, 20));
+        inFlight--;
+        return new Response(new Uint8Array([1, 2, 3]), { headers: { 'content-type': 'audio/mpeg' } });
+    });
+
+    const s = defaults();
+    assert.equal(s.fish.concurrency, 1);
+    s.fish.keys = ['k'];
+    s.voices.push({ name: '小雨', id: 'v' });
+
+    const makeLines = (prefix, count) => Array.from({ length: count }, (_, i) => ({ speaker: '小雨', text: prefix + i }));
+
+    // Default concurrency = 1
+    const p1 = createPlayer(s, () => {}, () => {});
+    await Promise.all(makeLines('a', 4).map(l => p1.clip(l)));
+    assert.equal(maxInFlight, 1);
+
+    // Concurrency = 3
+    maxInFlight = 0;
+    s.fish.concurrency = 3;
+    const p3 = createPlayer(s, () => {}, () => {});
+    await Promise.all(makeLines('b', 6).map(l => p3.clip(l)));
+    assert.equal(maxInFlight, 3);
+
+    // Concurrency > 5 clamped to 5
+    maxInFlight = 0;
+    s.fish.concurrency = 99;
+    const p5 = createPlayer(s, () => {}, () => {});
+    await Promise.all(makeLines('c', 8).map(l => p5.clip(l)));
+    assert.equal(maxInFlight, 5);
+});

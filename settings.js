@@ -202,7 +202,7 @@ export function settingsPanel(settings, save, player) {
                 row(`<button class="fv-key ${i===fish.active?'fv-current':''}" data-do="active" title="设为当前密钥">${i===fish.active?'当前':'选用'} ${i+1}</button>` +
                 keyInput(fish.keys,i,'') + mini('balance','查询这一条','rotate') + mini('remove','移除密钥','trash-can')) +
                 `<div class="fv-balance">${esc(balances.get(key) || '')}</div>`,i)).join('');
-            return section('Fish Audio', base(fish,'https://api.fish.audio') + via(fish) + secretNote) +
+            return section('Fish Audio', base(fish,'https://api.fish.audio') + via(fish) + number(fish,'concurrency','并发数',1,5,1) + note('最多同时生成的音频数量（1–5，默认 1）。数值越大生成越快，但可能更容易触发接口限流。') + secretNote) +
                 section('API Key', summary + row(btn('key','添加 Key','plus') + btn('balances','查询全部余额','wallet',true)) +
                 note('从当前 Key 开始，额度不足时依次尝试下一条，成功后记住该 Key。')) +
                 section('合成参数',

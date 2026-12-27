@@ -149,8 +149,51 @@ async function digest(value) {
 export function createPlayer(settings, onSwitch, warn, onClipsChanged = () => {}) {
     const memory = new Map(), pending = new Map();
     const knownCached = new Set(), checkedCache = new Set();
-    let queue = Promise.resolve(), generation = new AbortController();
+    let generation = new AbortController();
     let playing, ticket = 0, memoryBytes = 0;
+    let activeSlots = 0;
+    const waiters = [];
+    const maxConcurrency = () => Math.min(5, Math.max(1, Math.floor(Number(settings.fish?.concurrency)) || 1));
+
+    function drainSlots() {
+        while (activeSlots < maxConcurrency() && waiters.length) {
+            const next = waiters.shift();
+            if (next.signal.aborted) {
+                next.reject(new DOMException('已取消', 'AbortError'));
+                continue;
+            }
+            activeSlots++;
+            next.resolve();
+        }
+    }
+
+    async function withSlot(signal, fn) {
+        if (signal.aborted) throw new DOMException('已取消', 'AbortError');
+        if (activeSlots >= maxConcurrency()) {
+            await new Promise((resolve, reject) => {
+                const waiter = { resolve, reject, signal };
+                const onAbort = () => {
+                    const i = waiters.indexOf(waiter);
+                    if (i >= 0) waiters.splice(i, 1);
+                    reject(new DOMException('已取消', 'AbortError'));
+                };
+                signal.addEventListener('abort', onAbort, { once: true });
+                waiter.resolve = () => {
+                    signal.removeEventListener('abort', onAbort);
+                    resolve();
+                };
+                waiters.push(waiter);
+            });
+        } else {
+            activeSlots++;
+        }
+        try {
+            return await fn();
+        } finally {
+            activeSlots--;
+            drainSlots();
+        }
+    }
 
     async function cached(key, signal, generate) {
         if (signal.aborted) throw new DOMException('已取消', 'AbortError');
@@ -185,7 +228,7 @@ export function createPlayer(settings, onSwitch, warn, onClipsChanged = () => {}
             if (spec.url !== speechSpec(settings, line, referenceId).url) throw Error('音频地址已变化，请重试');
             return synthesize(settings.fish, part, onSwitch, signal);
         };
-        const job = queue.then(() => cached(key,signal,() => {
+        const job = withSlot(signal, () => cached(key,signal,() => {
             const parts = splitSpeech(spec.body.text);
             if (parts.length === 1) return send(spec);
             const rate = spec.body.sample_rate || (spec.body.format === 'opus' ? 48000 : 44100);
@@ -200,7 +243,6 @@ export function createPlayer(settings, onSwitch, warn, onClipsChanged = () => {}
             }
         });
         pending.set(key, job);
-        queue = job.catch(() => {});
         onClipsChanged();
         return job;
     }
