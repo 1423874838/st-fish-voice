@@ -1,0 +1,137 @@
+import { parseLines, voiceFor } from './core.js';
+
+export function endpoint(base, path, fish = false) {
+    let url;
+    try { url = new URL(base.trim()); } catch { throw Error('请填写完整的 Base URL'); }
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash)
+        throw Error('Base URL 需为 HTTP(S) 地址，不能包含凭据、查询参数或片段');
+    let root = url.href.replace(/\/+$/, '');
+    root = fish ? root.replace(/\/v1(?:\/tts)?$/i, '') : root.replace(/\/(?:chat\/completions|models)$/i, '');
+    return root + path;
+}
+
+function serviceError(status, detail, key) {
+    const message = String(detail).replaceAll(key || '\0', '***').replace(/\s+/g, ' ').slice(0, 180);
+    const quota = status === 402 || /insufficient[ _-]?(quota|credit|balance|funds)|not enough (credit|balance)|out of credit|(?:credit|balance|quota).{0,20}(?:insufficient|exhausted|depleted|not enough)|(?:余额|额度|积分)(?:已)?(?:不足|用尽|耗尽)/i.test(detail);
+    return Object.assign(Error('HTTP ' + status + ' · ' + message), { quota, status });
+}
+
+async function request(config, url, key, { body, model, signal, timeout = 90000 } = {}) {
+    const headers = {};
+    if (body) headers['Content-Type'] = 'application/json';
+    if (key) headers.Authorization = 'Bearer ' + key;
+    if (model) headers.model = model;
+    if (config.proxy) {
+        const local = globalThis.SillyTavern.getContext().getRequestHeaders();
+        headers['X-CSRF-Token'] = local['X-CSRF-Token'];
+        url = '/proxy/' + encodeURIComponent(url);
+    }
+    const ctl = new AbortController();
+    const abort = () => ctl.abort();
+    signal?.addEventListener('abort', abort);
+    const timer = setTimeout(abort, timeout);
+    try {
+        if (signal?.aborted) ctl.abort();
+        const response = await fetch(url, {
+            method: body ? 'POST' : 'GET', headers, body: body && JSON.stringify(body),
+            credentials: config.proxy ? 'same-origin' : 'omit', redirect: 'error', signal: ctl.signal,
+        });
+        const type = response.headers.get('content-type') || '';
+        if (!response.ok || /html/i.test(type) || (model && /json|text\//i.test(type))) {
+            const raw = await response.text();
+            throw serviceError(response.status, /html/i.test(type) ? '返回网页，请检查接口路径或酒馆代理设置' : raw || response.statusText, key);
+        }
+        if (!model) return await response.json();
+        const blob = await response.blob();
+        if (!blob.size) throw Error('Fish Audio 返回了空音频');
+        return blob;
+    } catch (err) {
+        if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
+        if (ctl.signal.aborted) throw Error('请求超时，请稍后重试');
+        if (err instanceof TypeError) throw Error('连接失败，请检查地址、网络、跨域限制与代理设置');
+        if (err instanceof SyntaxError) throw Error('接口未返回 JSON，请检查 Base URL');
+        throw err;
+    } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
+    }
+}
+
+export async function listModels(config) {
+    const result = await request(config, endpoint(config.base, '/models'), config.key.trim(), { timeout: 20000 });
+    const values = result?.data ?? result?.models ?? result;
+    const models = Array.isArray(values) ? values.map(x => typeof x === 'string' ? x : x?.id).filter(Boolean) : [];
+    if (!models.length) throw Error('未获取到模型，请手动填写模型 ID');
+    return [...new Set(models)].sort();
+}
+
+export async function analyze(config, messages, signal) {
+    if (!config.model.trim()) throw Error('请先在副 API 中选择模型');
+    const body = { model: config.model.trim(), messages, stream: false, temperature: config.temperature, max_tokens: config.maxTokens };
+    const result = await request(config, endpoint(config.base, '/chat/completions'), config.key.trim(), { body, signal, timeout: 150000 });
+    const message = result?.choices?.[0]?.message?.content;
+    if (typeof message !== 'string') throw Error('未收到副 API 的对话补全内容');
+    return parseLines(message);
+}
+
+export async function wallet(fish, key) {
+    const get = path => request(fish, endpoint(fish.base, path, true), key.trim(), { timeout: 15000 });
+    const [credit, pkg] = await Promise.all([
+        get('/wallet/self/api-credit?check_free_credit=true'),
+        get('/wallet/self/package').catch(() => null),
+    ]);
+    const c = credit?.data ?? credit, p = pkg?.data ?? pkg;
+    const amount = c?.available_credit ?? c?.credit ?? c?.balance;
+    if (amount == null && !c?.balance_status && c?.package_credit == null) throw Error('无法识别余额数据');
+    const state = { normal: '正常', low: '偏低', empty: '已用尽', exhausted: '已用尽', frozen: '已冻结', suspended: '暂停' };
+    return [
+        '可用 ' + (amount ?? '—'),
+        c.package_credit != null && '套餐信用 ' + c.package_credit,
+        p?.balance != null && '套餐剩余 ' + p.balance + (p.total != null ? '/' + p.total : ''),
+        c.has_free_credit && '含体验额度',
+        state[c.balance_status] || c.balance_status,
+    ].filter(Boolean).join(' · ');
+}
+
+export function speechSpec(settings, line) {
+    const f = settings.fish;
+    const model = f.model.trim();
+    if (!model) throw Error('请设置 Fish Audio 模型');
+    const id = voiceFor(settings, line.speaker);
+    const body = {
+        text: line.text, format: f.format, latency: f.latency, normalize: f.normalize,
+        chunk_length: f.chunk_length, temperature: f.temperature, top_p: f.top_p,
+        repetition_penalty: f.repetition_penalty,
+    };
+    if (id) body.reference_id = id;
+    if (f.language.trim()) body.language = f.language.trim();
+    if (f.format === 'mp3') body.mp3_bitrate = f.mp3_bitrate;
+    if (f.format === 'opus') body.opus_bitrate = f.opus_bitrate;
+    if (f.sample_rate) body.sample_rate = f.sample_rate;
+    if (model.endsWith('-free')) {
+        if (body.latency === 'low') body.latency = 'balanced';
+    } else body.prosody = { speed: f.speed, volume: f.volume };
+    return { url: endpoint(f.base, '/v1/tts', true), model, body };
+}
+
+export async function synthesize(fish, spec, onSwitch, signal) {
+    const config = { ...fish, keys: [...fish.keys] };
+    const tried = new Set();
+    for (let n = 0; n < config.keys.length; n++) {
+        const i = (config.active + n) % config.keys.length;
+        const key = config.keys[i].trim();
+        if (!key || tried.has(key)) continue;
+        tried.add(key);
+        try {
+            const blob = await request(config, spec.url, key, { body: spec.body, model: spec.model, signal });
+            if (i !== config.active && fish.base === config.base && fish.keys[i] === config.keys[i] && fish.active === config.active) {
+                fish.active = i;
+                onSwitch(i);
+            }
+            return blob;
+        } catch (err) {
+            if (!err.quota) throw err;
+        }
+    }
+    throw Error(tried.size ? '所有可用的 Fish Key 均已报告额度不足' : '请先添加 Fish Audio API Key');
+}

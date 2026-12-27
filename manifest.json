@@ -1,0 +1,12 @@
+{
+    "display_name": "对白配音 · Fish Voice",
+    "loading_order": 55,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "css": "style.css",
+    "author": "st-fish-voice",
+    "version": "1.0.0",
+    "homePage": "https://github.com/1423874838/st-fish-voice",
+    "generate_interceptor": "stFishVoiceStripMarkers"
+}

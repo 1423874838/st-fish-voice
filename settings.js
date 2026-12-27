@@ -1,0 +1,379 @@
+import { defaultPreset, readPreset, filterBody } from './core.js';
+import { listModels, wallet } from './api.js';
+
+const tabs = [
+    ['副 API', 'plug', '连接兼容 OpenAI 对话补全的服务，识别说话人和语气。'],
+    ['音频 API', 'wave-square', '配置 Fish Audio 合成参数与可轮换的密钥。'],
+    ['角色音色', 'users', '为每个说话人指定 Fish Audio 音色。'],
+    ['预设', 'layer-group', '启用的条目将按顺序发送，最后附上过滤后的正文。'],
+    ['正则', 'filter', '按顺序剔除无需分析的文本，聊天原文会保留。'],
+    ['其他设置', 'sliders', '决定何时调用服务，管理本机的语音缓存。'],
+];
+const paths = {
+    'wave-square':'M3 10v4m4-9v14m5-17v20m5-16v12m4-9v6',
+    plug:'M8 7V3m8 4V3M5 7h14v3a7 7 0 0 1-14 0ZM12 17v5',
+    users:'M15 20v-2a6 6 0 0 0-12 0v2M12.5 7a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0M16 4a3 3 0 0 1 0 6m1 3q5 1 5 7',
+    'layer-group':'m2 7 10-5 10 5-10 5ZM2 12l10 5 10-5M2 17l10 5 10-5',
+    filter:'M3 4h18l-7 9v6l-4 2v-8Z',
+    sliders:'M3 7h4m5 0h9M3 17h9m5 0h4M12 7a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0M17 17a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0',
+    'xmark':'m6 6 12 12M6 18 18 6',
+    eye:'M2 12q10-15 20 0-10 15-20 0ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0',
+    rotate:'M20 10a8 8 0 1 0-1 7M20 4v6h-6',
+    plus:'M5 12h14M12 5v14',
+    'trash-can':'M3 6h18M9 6V3h6v3m3 0-1 15H7L6 6m4 4v7m4-7v7',
+    wallet:'M21 8H4q-3-2 0-4h14v4M3 7v13h18V8m0 4h-6v4h6',
+    copy:'M9 9h12v12H9zM5 15H3V3h12v2',
+    'file-import':'M3 15v5h18v-5M12 3v12m-5-5 5 5 5-5',
+    'file-export':'M3 15v5h18v-5M12 15V3m-5 5 5-5 5 5',
+    'arrow-up':'M12 20V4m-7 7 7-7 7 7',
+    'arrow-down':'M12 4v16m-7-7 7 7 7-7',
+};
+const icon = name => `<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="${paths[name]}"/></svg>`;
+const esc = text => String(text).replaceAll('&','&amp;').replaceAll('"','&quot;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+const option = (value, label, selected) => `<option value="${esc(value)}" ${String(value) === String(selected) ? 'selected' : ''}>${esc(label)}</option>`;
+const btn = (action, title, glyph, primary = false) => `<button type="button" data-do="${action}" class="${primary ? 'fv-accent' : ''}">${icon(glyph)}${title}</button>`;
+const mini = (action, title, glyph, disabled = false) => `<button type="button" class="fv-icon" data-do="${action}" title="${title}" aria-label="${title}" ${disabled ? 'disabled' : ''}>${icon(glyph)}</button>`;
+const row = content => `<div class="fv-row">${content}</div>`;
+const grid = content => `<div class="fv-grid">${content}</div>`;
+const note = text => `<p class="fv-note">${text}</p>`;
+const section = (name, content) => `<section><h3>${name}</h3>${content}</section>`;
+const choices = list => list.map(x => `<option value="${esc(x)}"></option>`).join('');
+const order = (i, length) => mini('up','上移','arrow-up',i===0) + mini('down','下移','arrow-down',i===length-1) + mini('remove','删除','trash-can');
+
+export function settingsPanel(settings, save, player) {
+    const dialog = document.createElement('dialog');
+    dialog.id = 'fv-panel';
+    dialog.lang = 'zh-CN';
+    dialog.setAttribute('aria-label', '对白配音设置');
+    dialog.innerHTML = `
+        <header><div class="fv-logo">${icon('wave-square')}</div><strong>对白配音</strong><small>FISH VOICE</small>
+          <span class="fv-saved">自动保存</span>${mini('close','关闭','xmark')}</header>
+        <div class="fv-shell">
+            <nav>${tabs.map(([name, glyph], i) => `<button data-tab="${i}">${icon(glyph)}${name}</button>`).join('')}</nav>
+            <div class="fv-scroll"><div class="fv-content"></div></div>
+        </div><div class="fv-status" role="status" hidden></div>`;
+    document.body.append(dialog);
+    const $ = selector => dialog.querySelector(selector);
+    const panel = $('.fv-content');
+    const balances = new Map();
+    let tab = 0, models = [], statusTimer, switchTimer, fetching = false;
+    const { llm, fish, voices, rules, presets } = settings;
+    const preset = () => presets[settings.preset];
+    const items = () => [null, fish.keys, voices, preset().entries, rules][tab];
+    const status = (msg, bad = false) => {
+        const box = $('.fv-status');
+        box.textContent = msg;
+        box.classList.toggle('fv-bad', bad);
+        box.hidden = false;
+        clearTimeout(statusTimer);
+        statusTimer = setTimeout(() => box.hidden = true, bad ? 6500 : 3200);
+    };
+
+    function layout() {
+        const bindings = [];
+        const bind = (obj, key, redraw = false) => `data-field="${bindings.push({obj, key, redraw}) - 1}"`;
+        const input = (o, k, name, placeholder = '', type = 'text', extra = '') =>
+            `<label>${name}<input type="${type}" ${bind(o,k)} autocomplete="off" spellcheck="false" placeholder="${esc(placeholder)}" ${extra}></label>`;
+        const number = (o, k, name, min, max, step = 1) => input(o,k,name,'','number',`min="${min}" max="${max}" step="${step}"`);
+        const select = (o,k,name,options,redraw = false) =>
+            `<label>${name}<select ${bind(o,k,redraw)}>${options.map(x => Array.isArray(x) ? option(...x, o[k]) : option(x,x,o[k])).join('')}</select></label>`;
+        const toggle = (o, k, name, hint = '') => `<label class="fv-toggle"><input type="checkbox" ${bind(o,k)}><span>${name}${hint && note(hint)}</span></label>`;
+        const via = o => toggle(o,'proxy','使用酒馆 /proxy 转发','仅在直连受跨域限制且宿主已开启转发时使用。');
+        const base = (o, hint) => input(o, 'base', 'Base URL', hint, 'url');
+        const keyInput = (o,k,name) => `<div class="fv-secret">${input(o,k,name,'API Key','password')}${mini('reveal','显示或隐藏密钥','eye')}</div>`;
+        const card = (content,i) => `<article data-i="${i}">${content}</article>`;
+        const secretNote = note('密钥随酒馆扩展设置保存，请只填写可信地址。更换服务域名会清空对应密钥。');
+
+        function analysis() {
+            return section('连接设置', base(llm,'https://api.example.com/v1') + keyInput(llm,'key','API Key') +
+                row(input(llm,'model','模型','选择或手动填写模型 ID','text','list="fv-models"') +
+                `<datalist id="fv-models">${choices(models)}</datalist>` + btn('models', fetching ? '读取中…' : '获取模型','rotate',true)) +
+                (models.length ? select(llm,'model','可用模型', [['','请选择'], ...models]) : '') +
+                secretNote + via(llm)) +
+                section('对话补全', grid(number(llm,'temperature','温度',0,2,0.05) + number(llm,'maxTokens','输出上限 · Tokens',1,131072)) +
+                note('地址请包含所需的 /v1 等前缀。每次只发送当前楼层正文、人物名称和启用的预设。'));
+        }
+
+        function sound() {
+            const rates = { mp3:[32000,44100], opus:[48000], wav:[8000,16000,24000,32000,44100] };
+            const engines = ['s3-pro','s3-pro-free','s2.1-pro','s2.1-pro-free','s2-pro','drama-3','s1'];
+            const summary = fish.keys.map((key,i) => card(
+                row(`<button class="fv-key ${i===fish.active?'fv-current':''}" data-do="active" title="设为当前密钥">${i===fish.active?'当前':'选用'} ${i+1}</button>` +
+                keyInput(fish.keys,i,'') + mini('balance','查询这一条','rotate') + mini('remove','移除密钥','trash-can')) +
+                `<div class="fv-balance">${esc(balances.get(key) || '')}</div>`,i)).join('');
+            return section('Fish Audio', base(fish,'https://api.fish.audio') + via(fish) + secretNote) +
+                section('API Key', summary + row(btn('key','添加 Key','plus') + btn('balances','查询全部余额','wallet',true)) +
+                note('从当前 Key 开始，额度不足时依次尝试下一条，成功后记住该 Key。')) +
+                section('合成参数',
+                    grid(input(fish,'model','语音模型','s3-pro','text','list="fv-engines"') +
+                    `<datalist id="fv-engines">${choices(engines)}</datalist>` +
+                    input(fish,'language','语言代码','自动识别，如 zh') +
+                    select(fish,'format','格式',['mp3','wav','opus'],true) +
+                    select(fish,'sample_rate','采样率 · Hz',[[0,'自动'], ...rates[fish.format]]) +
+                    (fish.format==='mp3' ? select(fish,'mp3_bitrate','MP3 码率 · kbps',[64,128,192]) : fish.format==='opus' ? select(fish,'opus_bitrate','Opus 码率 · bps',[-1000,24000,32000,48000,64000]) : '') +
+                    select(fish,'latency','延迟模式',[['normal','质量优先'],['balanced','均衡'],['low','低延迟']]) +
+                    number(fish,'speed','语速',0.5,2,0.05) + number(fish,'volume','音量 · dB',-20,20,0.5) +
+                    number(fish,'temperature','温度',0,1,0.05) + number(fish,'top_p','Top P',0,1,0.05) +
+                    number(fish,'chunk_length','分段长度',100,300) + number(fish,'repetition_penalty','重复惩罚',0.5,2.5,0.05)) +
+                    toggle(fish,'normalize','规范数字、日期和单位读法') + note('Free 模型使用默认语速、音量，低延迟自动改为均衡。'));
+        }
+
+        function roles() {
+            return section('默认音色', input(fish, 'defaultVoice', 'Reference ID', '未填写时使用服务默认音色') +
+                note('请使用有权使用的 Fish 音色 ID。找不到匹配的角色时使用默认音色。')) +
+                section('角色列表', voices.map((v,i) => card(row(input(v,'name','角色名与别名','小雨|雨姐') + mini('remove','删除角色','trash-can')) +
+                input(v,'id','Reference ID','粘贴音色 ID'),i)).join('') +
+                btn('voice','添加角色','plus',true) + note('同一人的多个称呼用 | 分隔。副 API 会看到角色名与别名，不会收到音色 ID。'));
+        }
+
+        function prompts() {
+            const p = preset();
+            return section('当前预设', row(select(settings,'preset','使用预设',presets.map((x,i) => [i,x.name]),true) +
+                mini('copy','另存副本','copy') + mini('removePreset','删除预设','trash-can',presets.length===1)) +
+                input(p,'name','预设名称') +
+                row(btn('preset','新建','plus') + btn('import','导入 JSON','file-import') + btn('export','导出 JSON','file-export')) +
+                '<input type="file" hidden accept=".json,application/json" id="fv-import">') +
+                section('提示词条目', p.entries.map((entry,i) => card(
+                    row(toggle(entry,'enabled','启用') + order(i,p.entries.length)) +
+                    row(input(entry,'name','条目名称') + select(entry,'role','角色',[['system','系统'],['user','用户'],['assistant','助手']])) +
+                    `<label>内容<textarea rows="5" ${bind(entry,'content')}></textarea></label>`,i)).join('') +
+                    btn('entry','添加条目','plus',true) + note('保留 lines 数组及 quote、speaker、text 三个字段。插件会校验台词与原文是否一致。'));
+        }
+
+        function regexes() {
+            return section('排除规则', rules.map((r,i) => card(
+                row(toggle(r,'enabled','启用') + order(i,rules.length)) +
+                row(input(r,'name','名称') + input(r,'flags','标志','gi')) +
+                `<label>正则表达式<textarea rows="2" spellcheck="false" ${bind(r,'pattern')}></textarea></label>`,i)).join('') +
+                btn('rule','添加规则','plus',true) + note('使用 JavaScript 正则，不加首尾斜杠。g 匹配全部，i 忽略大小写，s 允许点号匹配换行。')) +
+                section('本地测试', '<label>测试正文<textarea rows="3" id="fv-sample"></textarea></label>' +
+                btn('preview','预览过滤结果','filter') + '<pre id="fv-output" hidden></pre>');
+        }
+
+        function other() {
+            return section('自动化', toggle(settings,'autoAnalyze','正文自动分析','新回复完成后自动发送给副 API。关闭后可用楼层右上角的麦克风手动分析。') +
+                toggle(settings,'autoAudio','语音自动生成','手动或自动分析成功后，逐句生成音频，不自动播放。关闭后首次点击时生成。') +
+                note('调用副 API 和 Fish Audio 可能产生费用。')) +
+                section('本地音频', note('重复播放优先复用本机缓存。缓存最多保留 160 条、共 100 MB。清除后再次生成可能产生费用。') + btn('clear','清除音频缓存','trash-can'));
+        }
+
+        panel.innerHTML = `<h2>${tabs[tab][0]}</h2>${note(tabs[tab][2])}` + [analysis,sound,roles,prompts,regexes,other][tab]();
+        dialog.querySelectorAll('[data-tab]').forEach(b => b.setAttribute('aria-current', String(+b.dataset.tab === tab)));
+        for (const el of panel.querySelectorAll('[data-field]')) {
+            const { obj, key, redraw } = bindings[el.dataset.field];
+            if (el.type === 'checkbox') el.checked = obj[key];
+            else el.value = obj[key];
+            const deferred = ['number','url'].includes(el.type);
+            el.addEventListener(deferred ? 'change' : 'input', () => {
+                let value = el.type === 'checkbox' ? el.checked : el.value;
+                if (typeof obj[key] === 'number') {
+                    if (value === '' || !el.validity.valid) {
+                        el.value = obj[key];
+                        status('请在允许范围内输入有效数值', true);
+                        return;
+                    }
+                    value = Number(value);
+                }
+                if (key === 'base') {
+                    value = value.trim();
+                    if (value && !/^https?:\/\//i.test(value)) {
+                        el.value = obj.base;
+                        return status('请填写以 http:// 或 https:// 开头的地址', true);
+                    }
+                    const origin = s => { try { return new URL(s).origin; } catch { return ''; } };
+                    if (obj.base && origin(obj.base) !== origin(value)) {
+                        if (obj === llm) llm.key = '';
+                        else { fish.keys.splice(0,fish.keys.length,''); fish.active = 0; balances.clear(); }
+                        status('服务地址已更换，请重新填写对应密钥');
+                    }
+                    if (obj === llm) {
+                        models = [];
+                        $('#fv-models')?.replaceChildren();
+                        panel.querySelector('select')?.closest('label')?.remove();
+                    }
+                }
+                if (key === 'format') fish.sample_rate = 0;
+                obj[key] = value;
+                if (obj === llm && key === 'model') {
+                    for (const peer of panel.querySelectorAll('[data-field]')) {
+                        if (peer !== el && bindings[peer.dataset.field].key === key) peer.value = value;
+                    }
+                }
+                if (obj === preset() && key === 'name') panel.querySelector('select').selectedOptions[0].textContent = value;
+                save();
+                if (redraw) layout();
+                if (key === 'base') {
+                    panel.querySelectorAll('.fv-secret input').forEach((field,i) => field.value = obj === llm ? obj.key : obj.keys[i] || '');
+                    if (obj === fish) {
+                        if (fish.keys.length !== panel.querySelectorAll('article').length) layout();
+                        updateBalances();
+                    }
+                }
+                if (obj === fish.keys) updateBalances();
+            });
+            if (obj === llm && key === 'key') {
+                el.addEventListener('change', () => {
+                    if (llm.base && llm.key.trim() && !llm.model) getModels().catch(error);
+                });
+            }
+        }
+    }
+
+    function updateBalances() {
+        for (const article of panel.querySelectorAll('article[data-i]')) {
+            const value = article.querySelector('.fv-balance');
+            if (value) value.textContent = balances.get(fish.keys[article.dataset.i]) || '';
+        }
+    }
+    async function check(key) {
+        balances.set(key, '查询中…');
+        updateBalances();
+        const base = fish.base;
+        try {
+            const summary = await wallet(fish, key);
+            if (base === fish.base) balances.set(key, summary);
+        } catch (err) {
+            balances.set(key, err.message);
+        }
+        updateBalances();
+    }
+    async function getModels() {
+        if (fetching) return;
+        const { base, key } = llm;
+        fetching = true;
+        const b = $('[data-do="models"]');
+        b.disabled = true;
+        b.textContent = '读取中…';
+        try {
+            const list = await listModels(llm);
+            if (base !== llm.base || key !== llm.key) return;
+            models = list;
+            if (!llm.model) llm.model = list[0];
+            save();
+            status('已获取 ' + list.length + ' 个模型');
+        } finally {
+            fetching = false;
+            if (dialog.open && tab === 0) layout();
+        }
+    }
+    function newPreset(obj) {
+        const item = readPreset(obj);
+        const base = item.name;
+        let i = 2;
+        while (presets.some(p => p.name === item.name)) item.name = base + ' ' + i++;
+        settings.preset = presets.push(item) - 1;
+    }
+    function download() {
+        const p = readPreset(preset());
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(new Blob([JSON.stringify(p,null,2)], {type:'application/json'}));
+        link.download = p.name.replace(/[^\w\u3400-\u9fff-]/g,'_') + '.json';
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+    }
+    const error = err => status(err.message, true);
+    async function perform(button) {
+        const action = button.dataset.do;
+        const i = Number(button.closest('article')?.dataset.i);
+        const list = items();
+        switch (action) {
+            case 'close': return dialog.close();
+            case 'reveal': {
+                const el = button.parentElement.querySelector('input');
+                el.type = el.type === 'text' ? 'password' : 'text';
+                return;
+            }
+            case 'models': return getModels();
+            case 'balances':
+            case 'balance': {
+                const keys = [...new Set((action === 'balance' ? [fish.keys[i]] : fish.keys).filter(k => k.trim()))];
+                if (!keys.length) throw Error('请先填写 Key');
+                return Promise.all(keys.map(check));
+            }
+            case 'active': fish.active = i; break;
+            case 'key': fish.keys.push(''); break;
+            case 'voice': voices.push({name:'',id:''}); break;
+            case 'preset': newPreset(defaultPreset()); break;
+            case 'copy': newPreset(preset()); break;
+            case 'removePreset':
+                if (presets.length < 2 || !confirm('删除当前预设？')) return;
+                presets.splice(settings.preset,1);
+                settings.preset = 0;
+                break;
+            case 'export': return download();
+            case 'import': return $('#fv-import').click();
+            case 'entry': list.push({ name:'新条目', role:'system', enabled:true, content:'' }); break;
+            case 'rule': list.push({ name:'新规则', flags:'g', enabled:true, pattern:'' }); break;
+            case 'remove':
+                if (tab===3 && list.length === 1) throw Error('预设至少需要一条指令');
+                if (tab===1 && list[i] && !confirm('移除这条密钥？')) return;
+                list.splice(i,1);
+                if (tab===1) {
+                    if (!list.length) list.push('');
+                    if (fish.active > i || fish.active >= list.length) fish.active--;
+                }
+                break;
+            case 'up': case 'down': {
+                const dest = i + (action === 'up' ? -1 : 1);
+                list.splice(dest,0,...list.splice(i,1));
+                break;
+            }
+            case 'preview': {
+                const out = $('#fv-output');
+                out.textContent = filterBody($('#fv-sample').value, rules).text || '（空）';
+                out.hidden = false;
+                return;
+            }
+            case 'clear':
+                if (confirm('清除本机所有对白配音缓存？')) {
+                    await player.clear();
+                    status('缓存已清除');
+                }
+                return;
+            default: return;
+        }
+        save();
+        layout();
+        if (['voice','rule','entry','key'].includes(action)) {
+            const cards = panel.querySelectorAll('article');
+            cards[cards.length-1]?.querySelector('input:not([type=checkbox])')?.focus();
+        }
+    }
+    dialog.addEventListener('click', event => {
+        const b = event.target.closest('button');
+        if (!b) return;
+        if (b.dataset.tab !== undefined) {
+            tab = Number(b.dataset.tab);
+            $('.fv-status').hidden = true;
+            layout();
+            $('.fv-scroll').scrollTop = 0;
+        } else perform(b).catch(error);
+    });
+    dialog.addEventListener('change', async event => {
+        const file = event.target.files?.[0];
+        if (!file || event.target.id !== 'fv-import') return;
+        try {
+            if (file.size > 1024 * 1024) throw Error('预设文件不能超过 1 MB');
+            newPreset(JSON.parse(await file.text()));
+            save();
+            layout();
+            status('已导入并切换预设');
+        } catch (err) {
+            event.target.value = '';
+            error(err);
+        }
+    });
+    dialog.addEventListener('close', () => panel.replaceChildren());
+    return {
+        open() { layout(); dialog.showModal(); },
+        saved() {
+            $('.fv-saved').textContent = '已保存';
+            clearTimeout(switchTimer);
+            switchTimer = setTimeout(() => $('.fv-saved').textContent = '自动保存', 1600);
+        },
+        switched(i) {
+            if (dialog.open && tab === 1) layout();
+            status('已切换至 Key ' + (i+1));
+        },
+    };
+}
