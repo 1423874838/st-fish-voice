@@ -45,10 +45,36 @@ function initialize() {
     ui = settingsPanel(settings, save, player);
     document.getElementById('fv-panel').addEventListener('close', refreshClips);
 
+    function lineFor(button) {
+        let line = controls.get(button);
+        if (line) return line;
+        if (button.dataset.fvSpeaker && button.dataset.fvText) {
+            line = { speaker: button.dataset.fvSpeaker, text: button.dataset.fvText };
+            controls.set(button, line);
+            return line;
+        }
+        const row = button.closest?.('.mes[mesid]');
+        if (!row) return null;
+        const message = context().chat?.[Number(row.getAttribute('mesid'))];
+        if (!reply(message)) return null;
+        const display = message.extra?.display_text;
+        const source = hasMarkers(display) ? display : message.mes;
+        const lines = marks(source);
+        const index = [...row.querySelectorAll('.fv-play')].indexOf(button);
+        line = index >= 0 ? lines[index] : null;
+        if (line) {
+            button.dataset.fvSpeaker = line.speaker;
+            button.dataset.fvText = line.text;
+            controls.set(button, line);
+        }
+        return line;
+    }
+
     function refreshClip(button) {
-        const line = controls.get(button);
+        const line = lineFor(button);
         if (!line) return;
         const state = player.status(line);
+        if (state === 'idle') player.warm(line);
         if (button.dataset.clip === state) return;
         button.dataset.clip = state;
         const prefix = state === 'pending' ? '正在准备语音 · ' : state === 'ready' ? '语音已就绪 · ' : '';
@@ -58,6 +84,18 @@ function initialize() {
     function refreshClips() {
         document.querySelectorAll('#chat .fv-play').forEach(refreshClip);
     }
+
+    // Delegate play clicks on document so buttons keep working even if another
+    // extension or host re-render clones nodes or rewrites .mes_text innerHTML.
+    document.addEventListener('click', e => {
+        const button = e.target?.closest?.('#chat .fv-play');
+        if (!button) return;
+        const line = lineFor(button);
+        if (!line) return;
+        e.preventDefault();
+        e.stopPropagation();
+        player.play(button, line);
+    });
 
     function mountMenu() {
         for (const [location, id] of [['#extensionsMenu','fv-wand'], ['#extensions_settings','fv-settings']]) {
@@ -82,16 +120,13 @@ function initialize() {
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'fv-play';
+        button.dataset.fvSpeaker = line.speaker;
+        button.dataset.fvText = line.text;
         controls.set(button, line);
         refreshClip(button);
         button.setAttribute('aria-pressed', 'false');
         button.dataset.state = 'idle';
         if (numbered) button.textContent = line.speaker;
-        button.onclick = e => {
-            e.preventDefault();
-            e.stopPropagation();
-            player.play(button, line);
-        };
         return button;
     }
 
@@ -156,6 +191,7 @@ function initialize() {
             for (const line of lines) group.append(playControl(line, true));
             box.append(group);
         }
+        box.querySelectorAll('.fv-play').forEach(refreshClip);
     }
 
     function draw(row) {
@@ -330,10 +366,21 @@ function initialize() {
         }
         rows.forEach(draw);
     });
-    observer.observe(document.getElementById('chat'), { childList: true, subtree: true, attributes:true, attributeFilter:['mesid'] });
+    const observeChat = () => {
+        const chatEl = document.getElementById('chat');
+        if (!chatEl || chatEl.dataset.fvObserved) return !!chatEl;
+        chatEl.dataset.fvObserved = '1';
+        observer.observe(chatEl, { childList: true, subtree: true, attributes:true, attributeFilter:['mesid'] });
+        return true;
+    };
+    observeChat();
     scan();
-    if (!document.getElementById('fv-wand')) {
-        const late = new MutationObserver(() => { mountMenu(); if (document.getElementById('fv-wand')) late.disconnect(); });
+    if (!document.getElementById('fv-wand') || !document.getElementById('chat')) {
+        const late = new MutationObserver(() => {
+            mountMenu();
+            if (observeChat()) scan();
+            if (document.getElementById('fv-wand') && document.getElementById('chat')) late.disconnect();
+        });
         late.observe(document.body, { childList:true, subtree:true });
     }
 }

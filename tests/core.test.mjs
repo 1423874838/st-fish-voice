@@ -310,3 +310,86 @@ test('audio cache follows edited readings and reuses original on removal', async
     await player.clip(line);
     assert.deepEqual(calls,[line.text,'[happy]あのんです！','[happy]アノンです！']);
 });
+
+test('audio cache survives reload via ArrayBuffer IDB storage, works without crypto.subtle, and hydrates ready status', async t => {
+    const storeMap = new Map();
+    const fakeIDB = {
+        open() {
+            const req = {};
+            queueMicrotask(() => {
+                req.result = {
+                    objectStoreNames: { contains: () => true },
+                    transaction() {
+                        const tx = {};
+                        const objStore = {
+                            put(val, key) { storeMap.set(key, val); },
+                            get(key) {
+                                const r = { result: storeMap.get(key) };
+                                queueMicrotask(() => tx.oncomplete?.());
+                                return r;
+                            },
+                            getKey(key) {
+                                const r = { result: storeMap.has(key) ? key : undefined };
+                                queueMicrotask(() => tx.oncomplete?.());
+                                return r;
+                            },
+                            clear() { storeMap.clear(); queueMicrotask(() => tx.oncomplete?.()); },
+                            index() {
+                                return {
+                                    openCursor() {
+                                        const c = {};
+                                        queueMicrotask(() => { c.result = null; c.onsuccess?.(); tx.oncomplete?.(); });
+                                        return c;
+                                    }
+                                };
+                            }
+                        };
+                        tx.objectStore = () => objStore;
+                        return tx;
+                    }
+                };
+                req.onsuccess?.();
+            });
+            return req;
+        }
+    };
+    const origIDB = globalThis.indexedDB;
+    const origCrypto = globalThis.crypto;
+    globalThis.indexedDB = fakeIDB;
+    try {
+        let fetchCount = 0;
+        t.mock.method(globalThis, 'fetch', async () => {
+            fetchCount++;
+            return new Response(new Uint8Array([1, 2, 3, 4]), { headers: { 'content-type': 'audio/mpeg' } });
+        });
+        const s = defaults();
+        s.fish.keys = ['test-key'];
+        s.voices.push({ name: '小雨', id: 'rain-id' });
+        const sample = { speaker: '小雨', text: '[温柔]早安。' };
+
+        // First session: generate and store in IndexedDB
+        const p1 = createPlayer(s, () => {}, () => {});
+        const b1 = await p1.clip(sample);
+        assert.equal(fetchCount, 1);
+        assert.equal(b1.size, 4);
+        const stored = [...storeMap.values()][0];
+        assert.ok(stored.data instanceof ArrayBuffer, 'should store ArrayBuffer in IDB');
+
+        // Simulate reload on non-HTTPS origin (crypto.subtle unavailable)
+        Object.defineProperty(globalThis, 'crypto', { value: {}, configurable: true });
+        let changed = 0;
+        const p2 = createPlayer(s, () => {}, () => {}, () => changed++);
+        assert.equal(p2.status(sample), 'idle');
+        p2.warm(sample);
+        await new Promise(r => setTimeout(r, 20));
+        assert.equal(p2.status(sample), 'ready', 'warm() should hydrate ready status from IDB');
+        assert.ok(changed >= 1);
+
+        const b2 = await p2.clip(sample);
+        assert.equal(fetchCount, 1, 'reload should reuse IDB cache without re-fetching');
+        assert.deepEqual(new Uint8Array(await b2.arrayBuffer()), new Uint8Array([1, 2, 3, 4]));
+    } finally {
+        globalThis.indexedDB = origIDB;
+        Object.defineProperty(globalThis, 'crypto', { value: origCrypto, configurable: true });
+    }
+});
