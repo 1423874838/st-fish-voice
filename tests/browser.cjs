@@ -12,6 +12,8 @@ const html = `<!doctype html><html lang="zh-CN"><meta charset="UTF-8"><meta name
 const handlers = {};
 window.saved = 0;
 window.alerts = [];
+const NativeAudio = window.Audio;
+window.Audio = class extends NativeAudio { constructor(src){super(src); window.lastAudio=this;} };
 window.toastr = new Proxy({}, {get(){return msg=>alerts.push(msg)}});
 window.emit = (name,...args)=>handlers[name]?.(...args);
 const source = '<think>“早安”</think>小雨说：“早安” 他回答：“早安”';
@@ -29,12 +31,13 @@ ctx.updateMessageBlock(1,ctx.chat[1]);
 window.SillyTavern = {getContext:()=>ctx};
 </script><script type="module" src="/index.js"></script></html>`;
 
-function wav() {
+function wav(value = 0) {
     const data = Buffer.alloc(16044);
     data.write('RIFF'); data.writeUInt32LE(data.length-8,4); data.write('WAVEfmt ',8);
     data.writeUInt32LE(16,16); data.writeUInt16LE(1,20); data.writeUInt16LE(1,22);
     data.writeUInt32LE(8000,24); data.writeUInt32LE(16000,28); data.writeUInt16LE(2,32);
     data.writeUInt16LE(16,34); data.write('data',36); data.writeUInt32LE(data.length-44,40);
+    if (value) for (let i=44;i<data.length;i+=2) data.writeInt16LE(value,i);
     return data;
 }
 
@@ -46,7 +49,8 @@ function wav() {
         const errors=[], calls=[], prompts=[];
         page.on('pageerror', e=>{ console.error(e); errors.push(e.message); });
         const server = 'https://tavern.test';
-        let delay = false;
+        let delay = false, failOnce = true;
+        const previews = [], queries = [];
         await page.route('**/*',async route=>{
             const req = route.request(), url = new URL(req.url());
             const pathname = url.pathname;
@@ -55,6 +59,18 @@ function wav() {
             if (url.origin===server && /^\/[a-z]+\.(js|css)$/.test(pathname))
                 return route.fulfill({path:path.join(__dirname,'..',pathname.slice(1))});
             const key = req.headers().authorization;
+            if (pathname==='/model' || pathname==='/model/rain-voice') {
+                const item = {_id:'rain-voice',title:'雨声',author:{nickname:'小晴'},languages:['zh'],tags:['温柔','平静'],
+                    samples:[{audio:'https://cdn.test/preview.wav'}]};
+                if (pathname!=='/model') return json(item);
+                queries.push(url.searchParams.get('title'));
+                const second = url.searchParams.get('page_number') === '2';
+                return json({items:second ? [{...item,_id:'b',title:'暖阳',samples:[]}] : [item],has_more:!second});
+            }
+            if (pathname==='/preview.wav') {
+                previews.push(key);
+                return route.fulfill({contentType:'audio/wav',body:wav()});
+            }
             if (pathname==='/v1/models') return json({data:[{id:'first'},{id:'second'}]});
             if (pathname==='/v1/chat/completions') {
                 prompts.push(req.postDataJSON());
@@ -67,7 +83,12 @@ function wav() {
             if (pathname==='/v1/tts') {
                 calls.push({key,body:req.postDataJSON(),model:req.headers().model});
                 if (key==='Bearer one') return route.fulfill({status:402,body:'insufficient credit'});
-                return route.fulfill({contentType:'audio/wav',body:wav()});
+                const text = req.postDataJSON().text;
+                if (text.startsWith('乙') && failOnce) {
+                    failOnce = false;
+                    return route.fulfill({status:503,body:'test failure'});
+                }
+                return route.fulfill({contentType:'audio/wav',body:wav(text.includes('甲')?1000:text.includes('乙')?2000:3000)});
             }
             return route.abort();
         });
@@ -106,7 +127,31 @@ function wav() {
         await tab(2);
         await click('voice');
         await loc('article input').first().fill('小雨|雨');
-        await loc('article input').last().fill('rain-voice');
+        await loc('article [data-do=library]').click();
+        await loc('#fv-query').fill('雨声');
+        await loc('#fv-language').selectOption('zh');
+        await loc('#fv-query').press('Enter');
+        await loc('.fv-result').waitFor();
+        assert.deepEqual(queries,['雨声']);
+        await screenshot('search');
+        await click('listen');
+        await loc('.fv-listen[data-state=playing]').waitFor();
+        assert.equal(previews.length,1);
+        assert.equal(previews[0],undefined);
+        await click('listen');
+        await click('next');
+        await loc('.fv-result strong').getByText('暖阳').waitFor();
+        page.once('dialog',d=>d.dismiss());
+        await click('listen');
+        await click('prev');
+        await loc('.fv-result strong').getByText('雨声').waitFor();
+        await click('use');
+        assert.equal(await loc('article input').last().inputValue(),'rain-voice');
+        assert.equal(await loc('.fv-selected').textContent(),'雨声');
+        await loc('article [data-do=listen]').click();
+        await loc('.fv-listen[data-state=playing]').waitFor();
+        await loc('article [data-do=listen]').click();
+        assert.equal(calls.length,0);
         await tab(3);
         await click('copy');
         await click('entry');
@@ -129,6 +174,15 @@ function wav() {
             const excess = await loc('.fv-scroll').evaluate(e=>e.scrollWidth-e.clientWidth);
             assert.ok(excess<=1,'tab '+i+' overflow '+excess);
             if(i===1) await screenshot('mobile');
+            if(i===2) {
+                await click('library');
+                await click('search');
+                await loc('.fv-result').waitFor();
+                await screenshot('mobile-search');
+                await click('use');
+                assert.equal(await page.evaluate(()=>ctx.extensionSettings.stFishVoice.fish.defaultVoice),'rain-voice');
+                await loc('section input').first().fill('');
+            }
         }
         await click('close');
         await loc('.fv-analyze').click();
@@ -198,7 +252,48 @@ function wav() {
         await play.first().click();
         await loc('.fv-play[data-state=playing]').waitFor();
         assert.equal(calls.length,3, 'IndexedDB cache should survive reload without a key');
+        await play.first().click();
+        const long = ['[轻声]'+'甲'.repeat(300)+'。','乙'.repeat(300)+'！','丙'.repeat(300)+'？'];
+        await page.evaluate(text=>{
+            Object.assign(ctx.extensionSettings.stFishVoice.fish,{keys:['two'],proxy:false,sample_rate:32000});
+            ctx.chat[1].mes='“长对白”⟦FV1：小雨｜'+text+'⟧';
+            ctx.updateMessageBlock(1,ctx.chat[1]);
+        },long.join(''));
+        assert.equal(await play.count(),1);
+        await play.click();
+        await page.waitForFunction(()=>alerts.some(x=>x.includes('503')));
+        await play.click();
+        await loc('.fv-play[data-state=playing]').waitFor();
+        assert.deepEqual(calls.slice(3).map(c=>c.body.text),[long[0],long[1],long[1],long[2]]);
+        assert.ok(calls.slice(3).every(c=>c.body.text.length<=500 && c.body.reference_id==='rain-voice'));
+        const stats = await page.evaluate(async()=>{
+            const data = new DataView(await (await fetch(lastAudio.src)).arrayBuffer());
+            return { duration:lastAudio.duration, rate:data.getUint32(24,true),
+                samples:[0,1,2].map(i=>data.getInt16(44+2*(i*32000+16000),true)) };
+        });
+        assert.equal(stats.duration,3);
+        assert.equal(stats.rate,32000);
+        stats.samples.forEach((x,i)=>assert.ok(Math.abs(x-(i+1)*1000)<5));
+        await play.click();
+        await play.click();
+        await loc('.fv-play[data-state=playing]').waitFor();
+        assert.equal(calls.length,7);
+        await play.click();
+        await loc('#fv-wand').click();
+        await tab(2);
+        await click('library');
+        await click('search');
+        await click('next');
+        await loc('.fv-result strong').getByText('暖阳').waitFor();
+        page.once('dialog',d=>d.accept());
+        await click('listen');
+        await loc('.fv-listen[data-state=playing]').waitFor();
+        assert.equal(calls.length,8);
+        assert.equal(calls[7].body.reference_id,'b');
+        await click('back');
+        await page.waitForFunction(()=>lastAudio.paused);
+        assert.deepEqual(await page.evaluate(()=>alerts),['HTTP 503 · test failure']);
         assert.deepEqual(errors,[]);
-        console.log('Browser OK',await page.evaluate(()=>alerts));
+        console.log('Browser OK: previews, role selection, quota recovery, failed segment retry, PCM order and duration, cache');
     } finally { await browser.close(); }
 })().catch(e=>{console.error(e);process.exitCode=1;});

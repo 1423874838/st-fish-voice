@@ -1,4 +1,5 @@
 import { speechSpec, synthesize } from './api.js';
+import { joinSpeech, splitSpeech } from './speech.js';
 
 // Keep audio out of chat files. In non-secure WebViews or private browsing,
 // use a bounded memory cache if persistent storage is unavailable.
@@ -45,27 +46,47 @@ async function digest(value) {
 export function createPlayer(settings, onSwitch, warn) {
     const memory = new Map(), pending = new Map();
     let queue = Promise.resolve(), generation = new AbortController();
-    let playing, ticket = 0;
+    let playing, ticket = 0, memoryBytes = 0;
 
-    function clip(line) {
-        const spec = speechSpec(settings, line);
+    async function cached(key, signal, generate) {
+        if (signal.aborted) throw new DOMException('已取消', 'AbortError');
+        if (memory.has(key)) return memory.get(key);
+        const id = await digest(key);
+        let blob = id && await cache('get', id).catch(() => null);
+        if (!blob) {
+            blob = await generate();
+            if (id && !signal.aborted) await cache('put', id, blob).catch(() => {});
+        }
+        if (signal.aborted) throw new DOMException('已取消', 'AbortError');
+        memory.set(key, blob);
+        memoryBytes += blob.size;
+        while (memory.size > 48 || memoryBytes > 48 * 1024 * 1024) {
+            const oldest = memory.keys().next().value;
+            memoryBytes -= memory.get(oldest).size;
+            memory.delete(oldest);
+        }
+        return blob;
+    }
+
+    function clip(line, referenceId) {
+        const spec = speechSpec(settings, line, referenceId);
         const key = JSON.stringify(spec);
         if (memory.has(key)) return Promise.resolve(memory.get(key));
         if (pending.has(key)) return pending.get(key);
         const signal = generation.signal;
-        const job = queue.then(async () => {
-            const id = await digest(key);
-            let blob = id && await cache('get', id).catch(() => null);
-            if (!blob) {
-                if (spec.url !== speechSpec(settings, line).url) throw Error('音频地址已变化，请重试');
-                blob = await synthesize(settings.fish, spec, onSwitch, signal);
-                if (id && !signal.aborted) await cache('put', id, blob).catch(() => {});
-            }
-            if (signal.aborted) throw new DOMException('已取消', 'AbortError');
-            memory.set(key, blob);
-            if (memory.size > 48) memory.delete(memory.keys().next().value);
-            return blob;
-        }).finally(() => { if (pending.get(key) === job) pending.delete(key); });
+        const send = part => {
+            if (spec.url !== speechSpec(settings, line, referenceId).url) throw Error('音频地址已变化，请重试');
+            return synthesize(settings.fish, part, onSwitch, signal);
+        };
+        const job = queue.then(() => cached(key,signal,() => {
+            const parts = splitSpeech(spec.body.text);
+            if (parts.length === 1) return send(spec);
+            const rate = spec.body.sample_rate || (spec.body.format === 'opus' ? 48000 : 44100);
+            return joinSpeech(parts, text => {
+                const part = { ...spec, body: { ...spec.body, text } };
+                return cached(JSON.stringify(part), signal, () => send(part));
+            }, rate, signal);
+        })).finally(() => { if (pending.get(key) === job) pending.delete(key); });
         pending.set(key, job);
         queue = job.catch(() => {});
         return job;
@@ -82,7 +103,7 @@ export function createPlayer(settings, onSwitch, warn) {
         button.setAttribute('aria-pressed', 'false');
     }
 
-    async function play(button, line) {
+    async function play(button, line, preview = null) {
         const same = playing?.button === button;
         stop();
         if (same) return;
@@ -91,19 +112,24 @@ export function createPlayer(settings, onSwitch, warn) {
         button.dataset.state = 'loading';
         button.setAttribute('aria-pressed', 'true');
         try {
-            const blob = await clip(line);
+            const source = preview?.sample || await clip(line, preview?.id);
             if (current !== ticket) return;
             if (!button.isConnected) return stop();
-            const url = URL.createObjectURL(blob);
-            const audio = new Audio(url);
+            const url = typeof source === 'string' ? null : URL.createObjectURL(source);
+            const audio = new Audio(url || source);
             playing = { button, audio, url };
             audio.onended = () => { if (ticket === current) stop(); };
+            audio.onerror = () => {
+                if (ticket !== current) return;
+                stop();
+                (preview?.warn || warn)(preview?.sample ? '样音无法播放，请检查网络或更换音色' : '音频播放失败，请检查格式');
+            };
             await audio.play();
             if (current === ticket) button.dataset.state = 'playing';
         } catch (err) {
             if (current !== ticket) return;
             stop();
-            if (err.name !== 'AbortError') warn(err.name === 'NotAllowedError' ? '语音已就绪，请再点击一次播放' : err.message);
+            if (err.name !== 'AbortError') (preview?.warn || warn)(err.name === 'NotAllowedError' ? '语音已就绪，请再点击一次播放' : err.message);
         }
     }
 
@@ -116,9 +142,11 @@ export function createPlayer(settings, onSwitch, warn) {
 
     return {
         play, reset, clip, stop,
+        stopPreview() { if (playing?.button.closest('#fv-panel')) stop(); },
         async clear() {
             reset();
             memory.clear();
+            memoryBytes = 0;
             if (globalThis.indexedDB) await cache('clear');
         },
     };

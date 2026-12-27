@@ -1,7 +1,50 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { defaults, filterBody, annotate, strip, marks, makeMark, parseLines, readPreset, messagesFor } from '../core.js';
-import { endpoint, listModels, wallet, speechSpec, synthesize } from '../api.js';
+import { endpoint, listModels, wallet, speechSpec, synthesize, searchVoices, getVoice } from '../api.js';
+import { splitSpeech } from '../speech.js';
+
+test('500 includes tags, splits at complete sentences and preserves closing quotes', () => {
+    const exactly = '[温柔]' + '好'.repeat(495) + '。';
+    assert.equal(exactly.length,500);
+    assert.deepEqual(splitSpeech(exactly),[exactly]);
+    assert.deepEqual(splitSpeech(exactly+'嗯'),[exactly,'嗯']);
+    const parts = ['[轻声]“' + '甲'.repeat(296)+'。” ', '乙'.repeat(299)+'？', '丙'.repeat(284)+'！'];
+    assert.deepEqual(splitSpeech(parts.join('')), parts);
+    const clause = '丁'.repeat(300)+'，';
+    assert.deepEqual(splitSpeech(clause+'好'.repeat(250)), [clause,'好'.repeat(250)]);
+});
+
+test('hard breaks do not tear emotion tags, surrogate pairs or grapheme clusters', () => {
+    const family = '👨‍👩‍👧‍👦';
+    for (const text of ['语'.repeat(498)+'[微笑]你好', '早'.repeat(500)+'。','a'.repeat(499)+family+'好', '語'.repeat(1603), '[哭]'+family.repeat(110)]) {
+        const parts = splitSpeech(text);
+        assert.equal(parts.join(''),text);
+        assert.ok(parts.every(p => p.length <= 500 && p.length > 0 && p.isWellFormed()));
+        assert.ok(!parts.some(p => p.endsWith('[') || p.startsWith(']') || p.endsWith('👨') || p==='。'));
+    }
+    assert.throws(()=>splitSpeech('['+'笑'.repeat(500)+']好'));
+});
+
+test('public library uses configured endpoint and active key, filters private items and unsafe samples',async t=>{
+    const fish = {...defaults().fish, base:'https://relay.test/fish/v1',keys:['a','b'],active:1};
+    const item = {_id:'abc',type:'tts',title:'测试',author:{nickname:'人'},samples:[{audio:'javascript:1'},{audio:'https://cdn.test/sample.mp3'}]};
+    const mock = t.mock.method(globalThis,'fetch',async url => Response.json(url.endsWith('/abc') ? item : {
+        items:[item,{...item,visibility:'private'},{...item,dmca_taken_down:true}],has_more:true
+    }));
+    const page = await searchVoices(fish,{title:'轻声 & 温和',language:'zh',page:3});
+    const [url,opts] = mock.mock.calls[0].arguments;
+    const parsed = new URL(url);
+    assert.equal(parsed.pathname,'/fish/model');
+    assert.equal(parsed.searchParams.get('title'),'轻声 & 温和');
+    assert.equal(parsed.searchParams.get('language'),'zh');
+    assert.equal(parsed.searchParams.get('page_number'),'3');
+    assert.equal(opts.headers.Authorization,'Bearer b');
+    assert.equal(page.items.length,1);
+    assert.equal(page.items[0].sample,'https://cdn.test/sample.mp3');
+    assert.equal(page.hasMore,true);
+    assert.deepEqual(await getVoice(fish,'abc'),page.items[0]);
+});
 
 const line = { quote:'“走吧。”', text:'[急切]走吧。', speaker:'小雨' };
 test('preserves original offsets across multiple regex exclusions and repeated speech', () => {

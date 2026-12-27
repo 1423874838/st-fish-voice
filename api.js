@@ -1,4 +1,5 @@
 import { parseLines, voiceFor } from './core.js';
+import { limit } from './speech.js';
 
 export function endpoint(base, path, fish = false) {
     let url;
@@ -65,6 +66,49 @@ export async function listModels(config) {
     return [...new Set(models)].sort();
 }
 
+function voiceInfo(item) {
+    const id = String(item?._id ?? item?.id ?? '').trim();
+    if (!id || item.dmca_taken_down || (item.type && item.type !== 'tts')) return null;
+    const samples = Array.isArray(item.samples) ? item.samples : [];
+    const sample = samples.map(s => s?.audio).find(value => {
+        try {
+            const url = new URL(value);
+            return url.protocol === 'https:' && !url.username && !url.password;
+        } catch { return false; }
+    });
+    return {
+        id, title: String(item.title || id), sample,
+        author: String(item.author?.nickname || ''),
+        languages: Array.isArray(item.languages) ? item.languages.join(' / ') : '',
+        tags: Array.isArray(item.tags) ? item.tags.slice(0,4).join(' · ') : '',
+    };
+}
+
+function voiceRequest(fish, path, signal) {
+    const key = fish.keys[fish.active]?.trim() || fish.keys.find(k => k.trim())?.trim();
+    if (!key) throw Error('请先在音频 API 中填写 Fish Audio Key');
+    return request(fish, endpoint(fish.base, path, true), key, { signal, timeout: 20000 });
+}
+
+export async function searchVoices(fish, { title, language, page }, signal) {
+    const params = new URLSearchParams({ page_number: String(page), page_size: '10', sort_by: 'score' });
+    if (title.trim()) params.set('title', title.trim());
+    if (language) params.set('language', language);
+    const result = await voiceRequest(fish, '/model?' + params, signal);
+    const data = result?.data ?? result;
+    if (!Array.isArray(data?.items)) throw Error('未收到音色列表，请确认音频服务支持 GET /model');
+    const items = data.items.filter(v => !v?.visibility || v.visibility === 'public')
+        .map(voiceInfo).filter(Boolean);
+    const hasMore = data.has_more ?? (page * 10 < (data.accessible_upper_bound ?? data.total));
+    return { items, hasMore };
+}
+
+export async function getVoice(fish, id, signal) {
+    if (!/^[a-z0-9_-]+$/i.test(id)) throw Error('请填写有效的音色 ID');
+    const result = await voiceRequest(fish, '/model/' + encodeURIComponent(id), signal);
+    return voiceInfo(result?.data ?? result);
+}
+
 export async function analyze(config, messages, signal) {
     if (!config.model.trim()) throw Error('请先在副 API 中选择模型');
     const body = { model: config.model.trim(), messages, stream: false, temperature: config.temperature, max_tokens: config.maxTokens };
@@ -93,11 +137,11 @@ export async function wallet(fish, key) {
     ].filter(Boolean).join(' · ');
 }
 
-export function speechSpec(settings, line) {
+export function speechSpec(settings, line, referenceId) {
     const f = settings.fish;
     const model = f.model.trim();
     if (!model) throw Error('请设置 Fish Audio 模型');
-    const id = voiceFor(settings, line.speaker);
+    const id = referenceId ?? voiceFor(settings, line.speaker);
     const body = {
         text: line.text, format: f.format, latency: f.latency, normalize: f.normalize,
         chunk_length: f.chunk_length, temperature: f.temperature, top_p: f.top_p,
@@ -115,6 +159,7 @@ export function speechSpec(settings, line) {
 }
 
 export async function synthesize(fish, spec, onSwitch, signal) {
+    if (spec.body.text.length > limit) throw Error('单段语音超出 500 字符');
     const config = { ...fish, keys: [...fish.keys] };
     const tried = new Set();
     for (let n = 0; n < config.keys.length; n++) {

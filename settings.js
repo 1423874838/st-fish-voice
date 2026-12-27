@@ -1,5 +1,5 @@
 import { defaultPreset, readPreset, filterBody } from './core.js';
-import { listModels, wallet } from './api.js';
+import { listModels, wallet, searchVoices, getVoice } from './api.js';
 
 const tabs = [
     ['副 API', 'plug', '连接兼容 OpenAI 对话补全的服务，识别说话人和语气。'],
@@ -10,6 +10,9 @@ const tabs = [
     ['其他设置', 'sliders', '决定何时调用服务，管理本机的语音缓存。'],
 ];
 const paths = {
+    search:'M18 10a8 8 0 1 1-16 0 8 8 0 1 1 16 0m-2 6 6 6',
+    play:'M6 4l13 8-13 8Z',
+    back:'M20 12H4m7-7-7 7 7 7',
     'wave-square':'M3 10v4m4-9v14m5-17v20m5-16v12m4-9v6',
     plug:'M8 7V3m8 4V3M5 7h14v3a7 7 0 0 1-14 0ZM12 17v5',
     users:'M15 20v-2a6 6 0 0 0-12 0v2M12.5 7a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0M16 4a3 3 0 0 1 0 6m1 3q5 1 5 7',
@@ -69,7 +72,99 @@ export function settingsPanel(settings, save, player) {
         statusTimer = setTimeout(() => box.hidden = true, bad ? 6500 : 3200);
     };
 
+    let library, voiceTask;
+    const listen = () => `<button type="button" data-do="listen" aria-pressed="false" class="fv-listen">${icon('play')}<span>试听</span></button>`;
+    function stopVoiceTasks() {
+        voiceTask?.abort();
+        voiceTask = null;
+        player.stopPreview();
+    }
+
+    function voiceTarget(i) {
+        return Number.isInteger(i)
+            ? { obj:voices[i], key:'id', label:'title', name:voices[i].name || '角色 ' + (i+1) }
+            : { obj:fish, key:'defaultVoice', label:'defaultVoiceTitle', name:'默认音色' };
+    }
+
+    function openLibrary(target) {
+        stopVoiceTasks();
+        library = { target, top:$('.fv-scroll').scrollTop, items:[] };
+        panel.innerHTML = row(btn('back','返回','back') + '<h2>公开音色库</h2>') +
+            note('为「' + esc(target.name) + '」选择 Fish Audio 音色') +
+            section('搜索音色', row('<label>关键词<input type="search" id="fv-query" placeholder="音色名称、描述或标签" autocomplete="off"></label>' +
+                btn('search','搜索','search',true)) +
+                '<label>语言<select id="fv-language">' +
+                [['','全部语言'],['zh','中文'],['en','英语'],['ja','日语'],['ko','韩语'],['fr','法语'],['de','德语'],['es','西班牙语']]
+                    .map(([code,name]) => option(code,name,'')).join('') +
+                '</select></label>' + note('留空搜索可浏览热门音色。优先播放公开样音，缺少样音时会先询问是否合成。')) +
+            '<div id="fv-results" aria-live="polite"></div>';
+        $('.fv-scroll').scrollTop = 0;
+        $('#fv-query').focus();
+    }
+
+    async function search(page) {
+        stopVoiceTasks();
+        const ctl = voiceTask = new AbortController();
+        const out = $('#fv-results');
+        const query = page ? library.query : { title:$('#fv-query').value, language:$('#fv-language').value };
+        const number = page || 1;
+        library.query = query;
+        library.page = number;
+        library.items = [];
+        out.textContent = '正在搜索…';
+        try {
+            const { items, hasMore } = await searchVoices(fish,{...query,page:number},ctl.signal);
+            if (ctl.signal.aborted) return;
+            library.items = items;
+            const next = hasMore ? btn('next','下一页','arrow-down') : '';
+            const prev = number > 1 ? btn('prev','上一页','arrow-up') : '';
+            out.innerHTML = (items.length ? items.map((voice,index) => {
+                const meta = [voice.author,voice.languages].filter(Boolean).join(' · ');
+                const selected = library.target.obj[library.target.key] === voice.id;
+                return `<div class="fv-result" data-result="${index}">
+                    <div><strong title="${esc(voice.id)}">${esc(voice.title)}</strong>
+                    ${note(esc(meta))}${voice.tags ? note(esc(voice.tags)) : ''}</div>
+                    ${row(listen() + btn('use',selected ? '已选' : '使用','plus',!selected))}</div>`;
+            }).join('') : note('没有找到匹配音色，请尝试其他关键词或语言。')) +
+                row(prev + note('第 ' + number + ' 页') + next);
+            if (page) out.scrollIntoView({block:'start'});
+            else $('.fv-scroll').scrollTop = 0;
+        } catch (err) {
+            if (!ctl.signal.aborted) out.textContent = '搜索失败 · ' + err.message;
+        }
+    }
+
+    async function audition(button, i) {
+        if (button.getAttribute('aria-pressed') === 'true') return player.stopPreview();
+        stopVoiceTasks();
+        const ctl = voiceTask = new AbortController();
+        let voice = library?.items[Number(button.closest('[data-result]')?.dataset.result)];
+        let reason = '这个音色没有公开样音。';
+        if (!voice) {
+            const { obj, key } = voiceTarget(i);
+            const id = obj[key].trim();
+            if (!id) throw Error('请先搜索并选择音色，或输入音色 ID');
+            button.dataset.state = 'loading';
+            ctl.signal.addEventListener('abort', () => button.dataset.state = 'idle', {once:true});
+            try {
+                voice = await getVoice(fish,id,ctl.signal);
+            } catch (err) {
+                reason = '未能读取样音，' + err.message + '。';
+            } finally {
+                if (voiceTask === ctl) button.dataset.state = 'idle';
+            }
+            if (ctl.signal.aborted || id !== obj[key].trim()) return;
+            voice = { id, sample:voice?.sample };
+        }
+        if (!voice.sample && !confirm(reason + '是否使用当前 Fish Audio 配置合成一句试听？可能消耗 API 额度。')) return;
+        return player.play(button, {text:'你好，很高兴见到你。这是我的声音。'}, {
+            sample:voice.sample, id:voice.id, warn:msg => status(msg,true),
+        });
+    }
+
     function layout() {
+        stopVoiceTasks();
+        library = null;
         const bindings = [];
         const bind = (obj, key, redraw = false) => `data-field="${bindings.push({obj, key, redraw}) - 1}"`;
         const input = (o, k, name, placeholder = '', type = 'text', extra = '') =>
@@ -119,10 +214,13 @@ export function settingsPanel(settings, save, player) {
         }
 
         function roles() {
-            return section('默认音色', input(fish, 'defaultVoice', 'Reference ID', '未填写时使用服务默认音色') +
+            const picker = ({obj,key,label}) => input(obj,key,'Reference ID',key === 'id' ? '粘贴音色 ID' : '未填写时使用服务默认音色') +
+                row(btn('library','搜索音色','search') + listen()) +
+                (obj[label] ? '<span class="fv-selected">' + esc(obj[label]) + '</span>' : '');
+            return section('默认音色', picker(voiceTarget()) +
                 note('请使用有权使用的 Fish 音色 ID。找不到匹配的角色时使用默认音色。')) +
                 section('角色列表', voices.map((v,i) => card(row(input(v,'name','角色名与别名','小雨|雨姐') + mini('remove','删除角色','trash-can')) +
-                input(v,'id','Reference ID','粘贴音色 ID'),i)).join('') +
+                picker(voiceTarget(i)),i)).join('') +
                 btn('voice','添加角色','plus',true) + note('同一人的多个称呼用 | 分隔。副 API 会看到角色名与别名，不会收到音色 ID。'));
         }
 
@@ -193,6 +291,11 @@ export function settingsPanel(settings, save, player) {
                     }
                 }
                 if (key === 'format') fish.sample_rate = 0;
+                if (tab === 2 && (key === 'id' || key === 'defaultVoice')) {
+                    stopVoiceTasks();
+                    delete obj[key === 'id' ? 'title' : 'defaultVoiceTitle'];
+                    el.closest('article,section').querySelector('.fv-selected')?.remove();
+                }
                 obj[key] = value;
                 if (obj === llm && key === 'model') {
                     for (const peer of panel.querySelectorAll('[data-field]')) {
@@ -284,6 +387,25 @@ export function settingsPanel(settings, save, player) {
                 return;
             }
             case 'models': return getModels();
+            case 'library': return openLibrary(voiceTarget(i));
+            case 'search': return search();
+            case 'prev': return search(library.page-1);
+            case 'next': return search(library.page+1);
+            case 'listen': return audition(button,i);
+            case 'use':
+            case 'back': {
+                const {target,top,items} = library;
+                if (action === 'use') {
+                    const choice = items[Number(button.closest('[data-result]').dataset.result)];
+                    target.obj[target.key] = choice.id;
+                    target.obj[target.label] = choice.title;
+                    save();
+                    status('已为「' + target.name + '」选择 ' + choice.title);
+                }
+                layout();
+                $('.fv-scroll').scrollTop = top;
+                return;
+            }
             case 'balances':
             case 'balance': {
                 const keys = [...new Set((action === 'balance' ? [fish.keys[i]] : fish.keys).filter(k => k.trim()))];
@@ -363,7 +485,18 @@ export function settingsPanel(settings, save, player) {
             error(err);
         }
     });
-    dialog.addEventListener('close', () => panel.replaceChildren());
+    dialog.addEventListener('keydown', event => {
+        if (event.target.id === 'fv-query' && event.key === 'Enter' && !event.isComposing) {
+            event.preventDefault();
+            event.stopPropagation();
+            search().catch(error);
+        }
+    });
+    dialog.addEventListener('close', () => {
+        stopVoiceTasks();
+        library = null;
+        panel.replaceChildren();
+    });
     return {
         open() { layout(); dialog.showModal(); },
         saved() {
