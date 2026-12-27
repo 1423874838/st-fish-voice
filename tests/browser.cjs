@@ -174,11 +174,26 @@ function wav(value = 0) {
         await loc('article [data-do=up]').last().click();
         await loc('section select').first().selectOption('0');
         assert.equal(await loc('article').count(),3);
+        const template = '{{user}} 向 {{char}} 说话，语气为 {{getvar::语气}}。{{persona}}';
+        await loc('article textarea').first().fill(template);
+        await page.evaluate(()=>{
+            ctx.variables = {local:{get:key=>key==='语气'?'温柔':''}};
+            ctx.substituteParams = macro=>macro==='{{persona}}'?'<b>旅行者</b>':macro;
+        });
+        await click('previewPreset');
+        assert.ok((await loc('#fv-preset-preview').textContent()).includes('我 向 小雨 说话，语气为 温柔。<b>旅行者</b>'));
+        assert.equal(await loc('#fv-preset-preview b').count(),0);
+        assert.equal(prompts.length,0);
+        assert.equal(await loc('article textarea').first().inputValue(),template);
+        await click('previewPreset');
+        assert.ok(await loc('#fv-preset-preview').isHidden());
         const download = page.waitForEvent('download');
         await click('export');
         const file = await download;
         await loc('#fv-import').setInputFiles(await file.path());
         await page.waitForFunction(()=>ctx.extensionSettings.stFishVoice.presets.length===3);
+        assert.equal(await loc('article textarea').first().inputValue(),template);
+        await page.evaluate(()=>{ ctx.name1 = '新用户'; });
         await tab(4);
         await loc('#fv-sample').fill('<think>去掉</think>留下');
         await click('preview');
@@ -206,6 +221,7 @@ function wav(value = 0) {
         assert.equal(await play.count(),2);
         assert.equal(await loc('.mes_text q + .fv-play').count(),2);
         assert.equal(prompts[0].model,'second');
+        assert.equal(prompts[0].messages[0].content,'新用户 向 小雨 说话，语气为 温柔。<b>旅行者</b>');
         assert.equal(prompts[0].proxy_password,'modelkey');
         assert.ok(!prompts[0].messages.at(-1).content.includes('think'));
         assert.equal(calls.length,0);
@@ -244,6 +260,7 @@ function wav(value = 0) {
         await page.waitForFunction(()=>saved===2);
         await page.waitForTimeout(300);
         assert.equal(prompts.length,3);
+        assert.equal(prompts[2].messages[0].content,prompts[0].messages[0].content);
         assert.equal(calls.length,3);
         assert.equal(calls[2].key,'Bearer two');
         assert.equal(calls[2].body.text,'[开心]早安');

@@ -1,4 +1,4 @@
-import { defaultPreset, readPreset, filterBody } from './core.js';
+import { defaultPreset, readPreset, filterBody, presetMessages } from './core.js';
 import { listModels, wallet, searchVoices, getVoice, readLogs, clearLogs } from './api.js';
 
 const tabs = [
@@ -189,7 +189,7 @@ export function settingsPanel(settings, save, player) {
                     row(btn('showLog','查看日志','eye') + btn('clearLog','清除','trash-can')) +
                     '<pre hidden id="fv-log"></pre>') +
                 section('对话补全', grid(number(llm,'temperature','温度',0,2,0.05) + number(llm,'maxTokens','输出上限 · Tokens',1,131072)) +
-                note('地址请包含所需的 /v1 等前缀。每次只发送当前楼层正文、人物名称和启用的预设。'));
+                note('地址请包含所需的 /v1 等前缀。发送内容包括当前楼层正文、人物名称和已展开变量的预设条目。'));
         }
 
         function sound() {
@@ -234,6 +234,9 @@ export function settingsPanel(settings, save, player) {
                 input(p,'name','预设名称') +
                 row(btn('preset','新建','plus') + btn('import','导入 JSON','file-import') + btn('export','导出 JSON','file-export')) +
                 '<input type="file" hidden accept=".json,application/json" id="fv-import">') +
+                section('酒馆变量', note('在条目内容中使用 {{user}}、{{char}}、{{persona}}、{{getvar::变量名}} 或 {{getglobalvar::变量名}}。分析时会将展开后的值发送给副 API。') +
+                    row(btn('previewPreset','本地预览','eye') + note('仅显示启用条目，不调用 API。')) +
+                    '<pre id="fv-preset-preview" hidden></pre>') +
                 section('提示词条目', p.entries.map((entry,i) => card(
                     row(toggle(entry,'enabled','启用') + order(i,p.entries.length)) +
                     row(input(entry,'name','条目名称') + select(entry,'role','角色',[['system','系统'],['user','用户'],['assistant','助手']])) +
@@ -300,6 +303,7 @@ export function settingsPanel(settings, save, player) {
                     el.closest('article,section').querySelector('.fv-selected')?.remove();
                 }
                 obj[key] = value;
+                if (tab === 3) clearPresetPreview();
                 if (obj === llm && key === 'model') {
                     for (const peer of panel.querySelectorAll('[data-field]')) {
                         if (peer !== el && bindings[peer.dataset.field].key === key) peer.value = value;
@@ -377,6 +381,10 @@ export function settingsPanel(settings, save, player) {
         link.click();
         setTimeout(() => URL.revokeObjectURL(link.href), 30000);
     }
+    function clearPresetPreview() {
+        const out = $('#fv-preset-preview');
+        if (out) { out.textContent = ''; out.hidden = true; }
+    }
     const error = err => status(err.message, true);
     async function perform(button) {
         const action = button.dataset.do;
@@ -390,6 +398,14 @@ export function settingsPanel(settings, save, player) {
                 return;
             }
             case 'models': return getModels();
+            case 'previewPreset': {
+                const out = $('#fv-preset-preview');
+                if (!out.hidden) return clearPresetPreview();
+                const messages = presetMessages(preset(), globalThis.SillyTavern.getContext());
+                out.textContent = messages.map(m => '【' + m.role + '】\n' + m.content).join('\n\n');
+                out.hidden = false;
+                return;
+            }
             case 'showLog': {
                 const out = $('#fv-log');
                 out.textContent = readLogs().map(log => [
@@ -519,6 +535,7 @@ export function settingsPanel(settings, save, player) {
     return {
         clearLog() {
             clearLogs();
+            clearPresetPreview();
             const log = $('#fv-log');
             if (log) { log.textContent = ''; log.hidden = true; }
         },

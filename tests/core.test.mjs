@@ -131,6 +131,50 @@ test('parses fenced JSON, limits preset import to known fields, no keys in promp
     assert.deepEqual(readPreset({...s.presets[0], key:'SECRET'}),s.presets[0]);
     assert.throws(() => readPreset({entries:[]}));
 });
+test('preset variables follow the current chat without changing templates, roles or dialogue', () => {
+    const settings = defaults();
+    const entries = settings.presets[0].entries = [
+        {role:'system', enabled:true, content:'{{ user }} / {{CHAR}} / {{persona}} / {{persona}}'},
+        {role:'assistant', enabled:true, content:'{{getvar:: Tone }} {{getglobalvar::数值}}'},
+        {role:'user', enabled:true, content:'{{getvar::missing}}'},
+        {role:'system', enabled:false, content:'{{scenario}}'},
+        {role:'user', enabled:true, content:'{{setvar::Tone::x}} {{unknown}} {{user::x}}'},
+    ];
+    const original = structuredClone(entries);
+    const calls = [];
+    const context = {
+        name1:'小白$&', name2:'小雨',
+        variables:{
+            local:{ get:key => key === 'Tone' ? '柔和 {{char}}' : undefined },
+            global:{ get:key => key === '数值' ? 0 : 1 },
+        },
+        substituteParams(s) { calls.push(s); return '旁白'; },
+    };
+    const body = '“{{user}}” {{getvar::Tone}} {{scenario}}';
+    const result = messagesFor(settings,context,body);
+    assert.deepEqual(result.slice(0,-1), [
+        {role:'system',content:'小白$& / 小雨 / 旁白 / 旁白'},
+        {role:'assistant',content:'柔和 {{char}} 0'},
+        {role:'user',content:entries[4].content},
+    ]);
+    assert.equal(JSON.parse(result.at(-1).content).正文,body);
+    assert.deepEqual(calls,['{{persona}}']);
+    context.name1 = '小星';
+    context.name2 = '小雪';
+    assert.equal(messagesFor(settings,context,body)[0].content,'小星 / 小雪 / 旁白 / 旁白');
+    assert.deepEqual(entries,original);
+});
+test('preset expansion supports legacy hosts and isolates macro failures', () => {
+    const settings = defaults();
+    const entry = {name:'指令', role:'user', enabled:true, content:'{{user}} 对 {{char}} 说 {{getvar::Line}}'};
+    settings.presets[0].entries = [entry];
+    const ctx = {name1:'甲',name2:'乙'};
+    assert.equal(messagesFor(settings,ctx,'正文')[0].content,'甲 对 乙 说 {{getvar::Line}}');
+    ctx.substituteParamsExtended = s => s === '{{getvar::Line}}' ? '你好' : s;
+    assert.equal(messagesFor(settings,ctx,'正文')[0].content,'甲 对 乙 说 你好');
+    ctx.substituteParams = () => { throw Error('private data'); };
+    assert.throws(()=>messagesFor(settings,ctx,'正文'),/无法读取预设条目「指令」/);
+});
 test('base paths and voice routing', () => {
     assert.equal(endpoint('https://example.com/relay/v1/tts','/wallet/self/package',true),'https://example.com/relay/wallet/self/package');
     assert.equal(endpoint('https://example.com/v1/chat/completions','/models'),'https://example.com/v1/models');

@@ -48,10 +48,60 @@ export function readPreset(value) {
     return { name: value.name.trim(), entries };
 }
 
+// Imported prompts may contain commands. Only pass individual read macros to
+// the host, never a whole entry, the dialogue, or the result of a substitution.
+const readMacros = new Set((
+    'user char group charifnotgroup groupnotmuted notchar persona description personality scenario ' +
+    'mesexamples mesexamplesraw charprompt charinstruction charjailbreak charversion char_version ' +
+    'chardepthprompt creatornotes model lastmessage lastmessageid lastusermessage lastcharmessage ' +
+    'lastswipeid currentswipeid time date weekday isotime isodate idle_duration'
+).split(' '));
+
+export function presetMessages(preset, context) {
+    const cache = new Map();
+    function resolve(token, name, arg) {
+        name = name.toLowerCase();
+        const variable = name === 'getvar' || name === 'getglobalvar';
+        const key = arg?.trim();
+        if (variable && !key) return token;
+        if (!variable && (arg !== undefined || !readMacros.has(name))) return token;
+        const macro = '{{' + name + (variable ? '::' + key : '') + '}}';
+        if (cache.has(macro)) return cache.get(macro);
+
+        let value;
+        const scope = variable && context.variables?.[name === 'getvar' ? 'local' : 'global'];
+        if (typeof scope?.get === 'function') {
+            value = scope.get(key) ?? '';
+        } else if (name === 'user' && context.name1 != null) {
+            value = context.name1;
+        } else if (name === 'char' && context.name2 != null) {
+            value = context.name2;
+        } else {
+            const substitute = context.substituteParams ?? context.substituteParamsExtended;
+            if (typeof substitute === 'function') value = substitute.call(context, macro);
+            if (value == null || value === macro) return token;
+        }
+        const text = String(value ?? '');
+        cache.set(macro, text);
+        return text;
+    }
+    const messages = [];
+    for (const entry of preset.entries) {
+        if (!entry.enabled || !entry.content.trim()) continue;
+        let content;
+        try {
+            content = entry.content.replace(/\{\{\s*([a-z_]+)\s*(?:::([^{}\r\n]+))?\}\}/gi, resolve);
+        } catch {
+            throw Error('无法读取预设条目「' + entry.name + '」中的酒馆变量，请检查当前聊天和变量名');
+        }
+        if (content.trim()) messages.push({role:entry.role, content});
+    }
+    if (!messages.length) throw Error('预设展开后没有有效内容，请检查启用的条目和变量值');
+    return messages;
+}
+
 export function messagesFor(settings, context, body) {
-    const entries = settings.presets[settings.preset].entries;
-    const messages = entries.filter(e => e.enabled && e.content.trim()).map(({role, content}) => ({ role, content }));
-    if (!messages.length) throw Error('请先启用至少一条预设指令');
+    const messages = presetMessages(settings.presets[settings.preset], context);
     const characters = settings.voices.map(v => v.name.trim()).filter(Boolean);
     messages.push({ role: 'user', content: JSON.stringify({ 角色: context.name2, 用户: context.name1, 已知说话人: characters, 正文: body }) });
     return messages;
