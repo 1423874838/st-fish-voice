@@ -134,6 +134,9 @@
 #fv-panel .fv-result > div:first-child { flex:1 1 185px; }
 #fv-panel .fv-result strong { display:block; margin-bottom:4px; }
 #fv-panel .fv-selected { color:var(--accent); font-size:13px; overflow-wrap:anywhere; }
+#fv-panel #fv-trial-audio { width:100%; min-width:0; }
+#fv-panel #fv-trial-audio[hidden], #fv-panel #fv-trial-status:empty { display:none; }
+#fv-panel #fv-trial-status { overflow-wrap:anywhere; }
 #fv-panel .fv-listen[data-state=loading] svg { animation:fv-spin 1s linear infinite; }
 #fv-panel .fv-listen[data-state=loading] span, #fv-panel .fv-listen[data-state=playing] span { display:none; }
 #fv-panel .fv-listen[data-state=loading]::after { content:"加载中"; }
@@ -173,7 +176,7 @@
     #fv-panel header small { display:none; }
     #fv-panel .fv-shell { flex-direction:column; }
     #fv-panel nav { width:100%; display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:3px; padding:6px; border:0; border-bottom:1px solid var(--border); }
-    #fv-panel nav button:last-child { grid-column:1 / -1; }
+    #fv-panel nav button:last-child { grid-column:span 2; }
     #fv-panel nav button { padding:5px; justify-content:center; font-size:13px; gap:5px; }
     #fv-panel .fv-content { padding:16px 12px 26px; }
     #fv-panel section { padding:13px; gap:12px; margin-top:13px; }

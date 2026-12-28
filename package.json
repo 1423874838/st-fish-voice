@@ -2,7 +2,7 @@
   "name": "st-fish-voice",
   "private": true,
   "type": "module",
-  "version": "1.5.1",
+  "version": "1.6.0",
   "scripts": {
     "test": "node --test tests/core.test.mjs",
     "test:browser": "node tests/browser.cjs"

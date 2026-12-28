@@ -218,14 +218,14 @@ export function createPlayer(settings, onSwitch, warn, onClipsChanged = () => {}
         return blob;
     }
 
-    function clip(line, referenceId) {
-        const spec = speechSpec(settings, line, referenceId);
+    function clip(line, referenceId, modelOverride) {
+        const spec = speechSpec(settings, line, referenceId, modelOverride);
         const key = JSON.stringify(spec);
         if (memory.has(key)) return Promise.resolve(memory.get(key));
         if (pending.has(key)) return pending.get(key);
         const signal = generation.signal;
         const send = part => {
-            if (spec.url !== speechSpec(settings, line, referenceId).url) throw Error('音频地址已变化，请重试');
+            if (spec.url !== speechSpec(settings, line, referenceId, modelOverride).url) throw Error('音频地址已变化，请重试');
             return synthesize(settings.fish, part, onSwitch, signal);
         };
         const job = withSlot(signal, () => cached(key,signal,() => {

@@ -480,3 +480,33 @@ test('highlight pauses and resumes the same audio while standard buttons still s
     await click();
     assert.equal(control.dataset.state,'idle');
 });
+
+test('trial clips isolate the chosen model and voice, apply readings, and reuse matching audio only', async t => {
+    const s = defaults();
+    s.fish.keys = ['test'];
+    s.fish.defaultVoice = 'default-id';
+    s.fish.latency = 'low';
+    s.voices.push({name:'愛音',id:'anon-id'});
+    s.pronunciations.push({word:'愛音',reading:'あのん'});
+    const line = {speaker:'愛音',text:'[happy]愛音です！'};
+    const calls = [];
+    t.mock.method(globalThis,'fetch', async (url,opts) => {
+        calls.push({model:opts.headers.model,body:JSON.parse(opts.body)});
+        return new Response(new Uint8Array([calls.length]),{headers:{'Content-Type':'audio/wav'}});
+    });
+    const player = createPlayer(s);
+    const a = await player.clip(line,'anon-id','s2.1-pro-free');
+    assert.equal(s.fish.model,'s3-pro');
+    assert.equal(s.fish.latency,'low');
+    assert.equal(calls[0].body.latency,'balanced');
+    assert.equal(calls[0].body.prosody,undefined);
+    assert.equal(calls[0].body.text,'[happy]あのんです！');
+    assert.equal(await player.clip(line,'anon-id','s2.1-pro-free'),a);
+    await player.clip(line,'default-id','s2.1-pro-free');
+    await player.clip(line);
+    assert.deepEqual(calls.map(c=>[c.model,c.body.reference_id]),[
+        ['s2.1-pro-free','anon-id'],['s2.1-pro-free','default-id'],['s3-pro','anon-id'],
+    ]);
+    assert.equal(calls[2].body.latency,'low');
+    assert.equal(line.text,'[happy]愛音です！');
+});

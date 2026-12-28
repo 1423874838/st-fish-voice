@@ -2,6 +2,7 @@ import { correctPronunciation } from './speech.js';
 import { defaultPreset, readPreset, filterBody, presetMessages } from './core.js';
 import { listModels, wallet, searchVoices, getVoice, readLogs, clearLogs } from './api.js';
 
+const engines = ['s3-pro','s3-pro-free','s2.1-pro','s2.1-pro-free','s2-pro','drama-3','s1'];
 const tabs = [
     ['副 API', 'plug', '连接兼容 OpenAI 对话补全的服务，识别说话人和语气。'],
     ['音频 API', 'wave-square', '配置 Fish Audio 合成参数与可轮换的密钥。'],
@@ -10,6 +11,7 @@ const tabs = [
     ['正则', 'filter', '按顺序剔除无需分析的文本，聊天原文会保留。'],
     ['其他设置', 'sliders', '决定何时调用服务，管理本机的语音缓存。'],
     ['读音修正', 'book', '仅在生成音频时替换台词中的词语，聊天原文和配音标记保持不变。'],
+    ['试听', 'play', '选择说话人和模型，直接合成输入的台词。试听不会改变剧情配音模型，也不会写入聊天。'],
 ];
 const paths = {
     book:'M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5Q17 3 12 6v14',
@@ -75,9 +77,73 @@ export function settingsPanel(settings, save, player) {
         statusTimer = setTimeout(() => box.hidden = true, bad ? 6500 : 3200);
     };
 
+    // Keep the trial draft in memory only. Track the voice by object so removal
+    // or reordering of other voices cannot silently change the selected speaker.
+    const trial = { voice:null, model:'', text:'' };
+    let trialUrl, trialRun = 0;
+    function clearTrial() {
+        trialRun++;
+        const audio = $('#fv-trial-audio');
+        if (audio) {
+            audio.onerror = null;
+            if (audio.hasAttribute('src')) {
+                audio.pause();
+                audio.removeAttribute('src');
+                audio.load();
+            }
+            audio.hidden = true;
+            $('#fv-trial-status').textContent = '';
+            const button = $('[data-do="generateTrial"]');
+            button.disabled = false;
+            button.removeAttribute('aria-busy');
+        }
+        if (trialUrl) URL.revokeObjectURL(trialUrl);
+        trialUrl = null;
+    }
+
+    async function generateTrial(button) {
+        const text = trial.text.trim();
+        if (!text) throw Error('请输入试听文本');
+        const id = (trial.voice ? trial.voice.id : fish.defaultVoice).trim();
+        if (trial.voice && !id) throw Error('请先在「角色音色」中为该说话人设置音色 ID');
+        const model = $('#fv-trial-model').value;
+        if (!model) throw Error('请选择试听模型');
+        clearTrial();
+        const run = trialRun;
+        const audio = $('#fv-trial-audio'), info = $('#fv-trial-status');
+        const current = () => run === trialRun && dialog.open && audio.isConnected;
+        player.stop();
+        button.disabled = true;
+        button.setAttribute('aria-busy','true');
+        info.textContent = '正在生成试听音频…';
+        try {
+            const blob = await player.clip({text, speaker:trial.voice?.name || ''}, id, model);
+            if (!current()) return;
+            audio.onerror = () => {
+                if (current()) info.textContent = '无法播放该音频，请检查音频格式或改用 MP3。';
+            };
+            audio.src = trialUrl = URL.createObjectURL(blob);
+            audio.hidden = false;
+            info.textContent = '试听音频已就绪';
+            try {
+                await audio.play();
+            } catch (err) {
+                if (current() && !audio.error) info.textContent = '音频已生成，请点击播放器试听。';
+            }
+        } catch (err) {
+            if (current()) info.textContent = err.name === 'AbortError' ? '已取消生成' : '生成失败 · ' + err.message;
+        } finally {
+            if (current()) {
+                button.disabled = false;
+                button.removeAttribute('aria-busy');
+            }
+        }
+    }
+
     let library, voiceTask;
     const listen = () => `<button type="button" data-do="listen" aria-pressed="false" class="fv-listen">${icon('play')}<span>试听</span></button>`;
     function stopVoiceTasks() {
+        clearTrial();
         voiceTask?.abort();
         voiceTask = null;
         player.stopPreview();
@@ -197,7 +263,6 @@ export function settingsPanel(settings, save, player) {
 
         function sound() {
             const rates = { mp3:[32000,44100], opus:[48000], wav:[8000,16000,24000,32000,44100] };
-            const engines = ['s3-pro','s3-pro-free','s2.1-pro','s2.1-pro-free','s2-pro','drama-3','s1'];
             const summary = fish.keys.map((key,i) => card(
                 row(`<button class="fv-key ${i===fish.active?'fv-current':''}" data-do="active" title="设为当前密钥">${i===fish.active?'当前':'选用'} ${i+1}</button>` +
                 keyInput(fish.keys,i,'') + mini('balance','查询这一条','rotate') + mini('remove','移除密钥','trash-can')) +
@@ -267,6 +332,24 @@ export function settingsPanel(settings, save, player) {
                     btn('previewReading','预览修正结果','eye') + '<pre id="fv-output" hidden></pre>');
         }
 
+        function trialPanel() {
+            const selected = voices.indexOf(trial.voice);
+            if (selected < 0) trial.voice = null;
+            const speakers = voices.map((v,i) => option(i,(v.name.trim() || '角色 ' + (i+1)) +
+                (v.id.trim() ? '' : '（未设置音色）'), selected)).join('');
+            const modelList = [...new Set([fish.model.trim(), ...engines, trial.model].filter(Boolean))];
+            return section('试听设置',
+                grid('<label>说话人<select id="fv-trial-voice">' +
+                    option(-1,'默认音色',selected) + speakers + '</select></label>' +
+                    '<label>语音模型<select id="fv-trial-model">' +
+                    modelList.map(m => option(m,m,trial.model || fish.model.trim())).join('') + '</select></label>') +
+                '<label>试听文本<textarea id="fv-trial-text" rows="5" placeholder="[happy]おはよう！今日もいい天気だね。"></textarea></label>' +
+                note('支持情绪标签和读音修正。使用音频 API 的配置，首次合成可能消耗额度。') +
+                btn('generateTrial','生成并试听','play',true) +
+                '<div id="fv-trial-status" role="status" class="fv-note"></div>' +
+                '<audio id="fv-trial-audio" aria-label="试听音频" controls hidden></audio>');
+        }
+
         function other() {
             return section('自动化', toggle(settings,'autoAnalyze','正文自动分析','新回复完成后自动发送给副 API。关闭后可用楼层右上角的麦克风手动分析。') +
                 toggle(settings,'autoAudio','语音自动生成','用 FV 手动或自动分析成功后，立即逐句生成，不自动播放。转圈表示准备中，绿色表示已就绪。关闭后首次点击时生成。') +
@@ -275,7 +358,16 @@ export function settingsPanel(settings, save, player) {
                 section('本地音频', note('重复播放优先复用本机缓存。缓存最多保留 160 条、共 100 MB。清除后再次生成可能产生费用。') + btn('clear','清除音频缓存','trash-can'));
         }
 
-        panel.innerHTML = `<h2>${tabs[tab][0]}</h2>${note(tabs[tab][2])}` + [analysis,sound,roles,prompts,regexes,other,readings][tab]();
+        panel.innerHTML = `<h2>${tabs[tab][0]}</h2>${note(tabs[tab][2])}` + [analysis,sound,roles,prompts,regexes,other,readings,trialPanel][tab]();
+        const trialText = $('#fv-trial-text');
+        if (trialText) {
+            trialText.value = trial.text;
+            const speaker = $('#fv-trial-voice'), model = $('#fv-trial-model');
+            speaker.onchange = () => { clearTrial(); trial.voice = voices[Number(speaker.value)] || null; };
+            model.onchange = () => { clearTrial(); trial.model = model.value; };
+            trialText.oninput = () => { clearTrial(); trial.text = trialText.value; };
+            $('#fv-trial-audio').onplay = () => player.stop();
+        }
         dialog.querySelectorAll('[data-tab]').forEach(b => b.setAttribute('aria-current', String(+b.dataset.tab === tab)));
         for (const el of panel.querySelectorAll('[data-field]')) {
             const { obj, key, redraw } = bindings[el.dataset.field];
@@ -441,6 +533,7 @@ export function settingsPanel(settings, save, player) {
             case 'prev': return search(library.page-1);
             case 'next': return search(library.page+1);
             case 'listen': return audition(button,i);
+            case 'generateTrial': return generateTrial(button);
             case 'use':
             case 'back': {
                 const {target,top,items} = library;

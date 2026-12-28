@@ -210,7 +210,7 @@ function wav(value = 0) {
         await click('preview');
         assert.equal(await loc('#fv-output').textContent(),'留下');
         await page.setViewportSize({width:360,height:760});
-        for(const i of [0,1,2,3,4,5]){
+        for(const i of [0,1,2,3,4,5,6,7]){
             await tab(i);
             const excess = await loc('.fv-scroll').evaluate(e=>e.scrollWidth-e.clientWidth);
             assert.ok(excess<=1,'tab '+i+' overflow '+excess);
@@ -520,6 +520,36 @@ function wav(value = 0) {
         await page.waitForTimeout(350);
         assert.equal(calls.length,before+7,'swiping during pre-generation must stop the remaining lines');
         assert.equal(await chat(),'另一条回复');
+        const trialCalls = calls.length;
+        await page.evaluate(()=>{
+            const s = ctx.extensionSettings.stFishVoice;
+            s.voices = [{name:'小雨',id:'rain-voice'}];
+            s.fish.defaultVoice = 'default-voice';
+            s.fish.model = 's3-pro';
+        });
+        await loc('#fv-wand').click();
+        await tab(7);
+        await click('generateTrial');
+        assert.equal(calls.length,trialCalls);
+        await loc('#fv-trial-voice').selectOption({label:'小雨'});
+        await loc('#fv-trial-model').selectOption('s2.1-pro');
+        await loc('#fv-trial-text').fill('[happy]おはよう！');
+        await click('generateTrial');
+        await loc('#fv-trial-audio:not([hidden])').waitFor();
+        assert.equal(calls.at(-1).body.text,'[happy]おはよう！');
+        assert.equal(calls.at(-1).body.reference_id,'rain-voice');
+        assert.equal(calls.at(-1).model,'s2.1-pro');
+        assert.equal(await page.evaluate(()=>ctx.extensionSettings.stFishVoice.fish.model),'s3-pro');
+        await loc('#fv-trial-voice').selectOption('-1');
+        assert.ok(await loc('#fv-trial-audio').isHidden());
+        await click('generateTrial');
+        await loc('#fv-trial-audio:not([hidden])').waitFor();
+        assert.equal(calls.at(-1).body.reference_id,'default-voice');
+        await tab(2);
+        await tab(7);
+        assert.equal(await loc('#fv-trial-text').inputValue(),'[happy]おはよう！');
+        assert.equal(await chat(),'另一条回复');
+        await click('close');
         assert.deepEqual(errors,[]);
         console.log('Browser OK: previews, role selection, quota recovery, segment retry, PCM order and duration, cache, manual/automatic preload, save stalls and errors, deduplication, swipe cancellation');
     } finally { await browser.close(); }

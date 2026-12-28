@@ -187,9 +187,9 @@ export async function wallet(fish, key) {
     ].filter(Boolean).join(' · ');
 }
 
-export function speechSpec(settings, line, referenceId) {
+export function speechSpec(settings, line, referenceId, modelOverride) {
     const f = settings.fish;
-    const model = f.model.trim();
+    const model = (modelOverride ?? f.model).trim();
     if (!model) throw Error('请设置 Fish Audio 模型');
     const id = referenceId ?? voiceFor(settings, line.speaker);
     const body = {
