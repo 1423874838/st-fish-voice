@@ -150,6 +150,9 @@ export function createPlayer(settings, onSwitch, warn, onClipsChanged = () => {}
     const memory = new Map(), pending = new Map();
     const knownCached = new Set(), checkedCache = new Set();
     let generation = new AbortController();
+    // Chat changes abort dialogue work only. Trials still share slots and cached audio.
+    const trials = new Map();
+    let trialGeneration = new AbortController();
     let playing, ticket = 0, memoryBytes = 0;
     let activeSlots = 0;
     const waiters = [];
@@ -218,12 +221,13 @@ export function createPlayer(settings, onSwitch, warn, onClipsChanged = () => {}
         return blob;
     }
 
-    function clip(line, referenceId, modelOverride) {
+    function clip(line, referenceId, modelOverride, isTrial = false) {
         const spec = speechSpec(settings, line, referenceId, modelOverride);
         const key = JSON.stringify(spec);
         if (memory.has(key)) return Promise.resolve(memory.get(key));
-        if (pending.has(key)) return pending.get(key);
-        const signal = generation.signal;
+        const jobs = isTrial ? trials : pending;
+        if (jobs.has(key)) return jobs.get(key);
+        const signal = (isTrial ? trialGeneration : generation).signal;
         const send = part => {
             if (spec.url !== speechSpec(settings, line, referenceId, modelOverride).url) throw Error('音频地址已变化，请重试');
             return synthesize(settings.fish, part, onSwitch, signal);
@@ -237,12 +241,12 @@ export function createPlayer(settings, onSwitch, warn, onClipsChanged = () => {}
                 return cached(JSON.stringify(part), signal, () => send(part));
             }, rate, signal);
         })).finally(() => {
-            if (pending.get(key) === job) {
-                pending.delete(key);
+            if (jobs.get(key) === job) {
+                jobs.delete(key);
                 onClipsChanged();
             }
         });
-        pending.set(key, job);
+        jobs.set(key, job);
         onClipsChanged();
         return job;
     }
@@ -340,6 +344,7 @@ export function createPlayer(settings, onSwitch, warn, onClipsChanged = () => {}
 
     return {
         play, reset, clip, stop, warm,
+        trialClip: (line,id,model) => clip(line,id,model,true),
         status(line) {
             // Incomplete settings should never prevent a button from rendering.
             try {
@@ -350,6 +355,9 @@ export function createPlayer(settings, onSwitch, warn, onClipsChanged = () => {}
         stopPreview() { if (playing?.button.closest('#fv-panel')) stop(); },
         async clear() {
             reset();
+            trialGeneration.abort();
+            trialGeneration = new AbortController();
+            trials.clear();
             memory.clear();
             knownCached.clear();
             checkedCache.clear();

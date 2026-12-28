@@ -1,3 +1,4 @@
+import { createTrialHistory } from './trials.js';
 import { correctPronunciation } from './speech.js';
 import { defaultPreset, readPreset, filterBody, presetMessages } from './core.js';
 import { listModels, wallet, searchVoices, getVoice, readLogs, clearLogs } from './api.js';
@@ -80,70 +81,132 @@ export function settingsPanel(settings, save, player) {
     // Keep the trial draft in memory only. Track the voice by object so removal
     // or reordering of other voices cannot silently change the selected speaker.
     const trial = { voice:null, model:'', text:'' };
-    let trialUrl, trialRun = 0;
+    const recent = createTrialHistory(settings,save);
+    const jobs = new Set();
+    const rows = new Map();
+    let trialUrl, lastError = '', autoplay;
+    function draftKey() {
+        return JSON.stringify([trial.voice?.id ?? fish.defaultVoice, $('#fv-trial-model').value, trial.text.trim()]);
+    }
+    function refreshTrialStatus() {
+        const button = $('[data-do="generateTrial"]');
+        if (!button) return;
+        button.disabled = jobs.has(draftKey());
+        button.setAttribute('aria-busy',String(button.disabled));
+        $('#fv-trial-status').textContent = jobs.size ? '正在生成 ' + jobs.size + ' 条试听，切换页面后会继续。' : lastError;
+    }
+    function releaseAudio(audio) {
+        if (!audio?.hasAttribute('src')) return;
+        audio.onerror = audio.onplay = null;
+        audio.pause();
+        URL.revokeObjectURL(audio.src);
+        audio.removeAttribute('src');
+        audio.load();
+    }
     function clearTrial() {
-        trialRun++;
+        autoplay = null;
         const audio = $('#fv-trial-audio');
         if (audio) {
-            audio.onerror = null;
-            if (audio.hasAttribute('src')) {
-                audio.pause();
-                audio.removeAttribute('src');
-                audio.load();
-            }
+            releaseAudio(audio);
             audio.hidden = true;
-            $('#fv-trial-status').textContent = '';
-            const button = $('[data-do="generateTrial"]');
-            button.disabled = false;
-            button.removeAttribute('aria-busy');
         }
-        if (trialUrl) URL.revokeObjectURL(trialUrl);
         trialUrl = null;
     }
-
-    async function generateTrial(button) {
+    function leaveTrial() {
+        clearTrial();
+        for (const row of rows.values()) releaseAudio(row.querySelector('audio'));
+        rows.clear();
+    }
+    function bindPlayback(audio) {
+        audio.onplay = () => {
+            player.stop();
+            for (const other of panel.querySelectorAll('audio')) if (other !== audio) other.pause();
+            if (audio.id !== 'fv-trial-audio') autoplay = null;
+        };
+        audio.onerror = () => status('无法播放该音频，请检查音频格式或改用 MP3。',true);
+    }
+    function renderHistory() {
+        const list = $('#fv-trial-history');
+        if (!list) return;
+        for (const [item,row] of rows) {
+            if (recent.entries.includes(item)) continue;
+            releaseAudio(row.querySelector('audio'));
+            row.remove();
+            rows.delete(item);
+        }
+        // Preserve the playback position of older recordings when a job finishes.
+        for (const item of [...recent.entries].reverse()) {
+            if (rows.has(item)) continue;
+            const row = document.createElement('article');
+            const name = document.createElement('strong');
+            name.textContent = item.speaker;
+            const meta = document.createElement('p');
+            meta.className = 'fv-note';
+            meta.textContent = item.model + ' · ' + new Date(item.time).toLocaleString();
+            const text = document.createElement('p');
+            text.textContent = item.text;
+            const audio = document.createElement('audio');
+            audio.controls = true;
+            audio.preload = 'none';
+            audio.setAttribute('aria-label','回听 ' + item.speaker + ' · ' + item.model);
+            bindPlayback(audio);
+            audio.src = URL.createObjectURL(item.blob);
+            row.append(name,meta,text,audio);
+            rows.set(item,row);
+            list.prepend(row);
+        }
+        $('#fv-history-note').textContent = recent.temporary
+            ? '本机存储不可用，部分记录仅在当前页面保留。'
+            : rows.size ? '最近 ' + rows.size + ' 条，回听不消耗额度。' : '生成的试听音频会保留在这里，最多 10 条。';
+        $('[data-do="clearTrials"]').hidden = !rows.size && !recent.temporary;
+    }
+    async function generateTrial() {
         const text = trial.text.trim();
         if (!text) throw Error('请输入试听文本');
         const id = (trial.voice ? trial.voice.id : fish.defaultVoice).trim();
         if (trial.voice && !id) throw Error('请先在「角色音色」中为该说话人设置音色 ID');
         const model = $('#fv-trial-model').value;
         if (!model) throw Error('请选择试听模型');
+        const key = draftKey();
+        if (jobs.has(key)) return;
+        const speaker = trial.voice ? trial.voice.name.trim() || '角色 ' + (voices.indexOf(trial.voice)+1)
+            : fish.defaultVoiceTitle || '默认音色';
         clearTrial();
-        const run = trialRun;
-        const audio = $('#fv-trial-audio'), info = $('#fv-trial-status');
-        const current = () => run === trialRun && dialog.open && audio.isConnected;
+        const task = autoplay = {};
+        lastError = '';
+        jobs.add(key);
+        refreshTrialStatus();
         player.stop();
-        button.disabled = true;
-        button.setAttribute('aria-busy','true');
-        info.textContent = '正在生成试听音频…';
+        for (const audio of panel.querySelectorAll('audio')) audio.pause();
+        let blob;
         try {
-            const blob = await player.clip({text, speaker:trial.voice?.name || ''}, id, model);
-            if (!current()) return;
-            audio.onerror = () => {
-                if (current()) info.textContent = '无法播放该音频，请检查音频格式或改用 MP3。';
-            };
-            audio.src = trialUrl = URL.createObjectURL(blob);
-            audio.hidden = false;
-            info.textContent = '试听音频已就绪';
-            try {
-                await audio.play();
-            } catch (err) {
-                if (current() && !audio.error) info.textContent = '音频已生成，请点击播放器试听。';
-            }
+            blob = await player.trialClip({text,speaker},id,model);
+            await recent.add({text,speaker,model,blob,time:Date.now()});
         } catch (err) {
-            if (current()) info.textContent = err.name === 'AbortError' ? '已取消生成' : '生成失败 · ' + err.message;
+            lastError = err.name === 'AbortError' ? '已取消生成' : '生成失败 · ' + err.message;
+            return;
         } finally {
-            if (current()) {
-                button.disabled = false;
-                button.removeAttribute('aria-busy');
-            }
+            jobs.delete(key);
+            refreshTrialStatus();
+            renderHistory();
+        }
+        // Only autoplay in the original, unchanged foreground view.
+        const audio = $('#fv-trial-audio');
+        if (task !== autoplay || !dialog.open || !audio || document.hidden) return;
+        bindPlayback(audio);
+        audio.src = trialUrl = URL.createObjectURL(blob);
+        audio.hidden = false;
+        const src = trialUrl;
+        try { await audio.play(); }
+        catch {
+            if (src === trialUrl && !audio.error) status('音频已生成，请点击播放器试听。');
         }
     }
 
     let library, voiceTask;
     const listen = () => `<button type="button" data-do="listen" aria-pressed="false" class="fv-listen">${icon('play')}<span>试听</span></button>`;
     function stopVoiceTasks() {
-        clearTrial();
+        leaveTrial();
         voiceTask?.abort();
         voiceTask = null;
         player.stopPreview();
@@ -347,7 +410,9 @@ export function settingsPanel(settings, save, player) {
                 note('支持情绪标签和读音修正。使用音频 API 的配置，首次合成可能消耗额度。') +
                 btn('generateTrial','生成并试听','play',true) +
                 '<div id="fv-trial-status" role="status" class="fv-note"></div>' +
-                '<audio id="fv-trial-audio" aria-label="试听音频" controls hidden></audio>');
+                '<audio id="fv-trial-audio" aria-label="试听音频" controls hidden></audio>') +
+                section('最近试听', '<p class="fv-note" id="fv-history-note">正在读取本机试听记录…</p>' +
+                    '<div id="fv-trial-history"></div>' + btn('clearTrials','清空试听记录','trash-can'));
         }
 
         function other() {
@@ -363,10 +428,12 @@ export function settingsPanel(settings, save, player) {
         if (trialText) {
             trialText.value = trial.text;
             const speaker = $('#fv-trial-voice'), model = $('#fv-trial-model');
-            speaker.onchange = () => { clearTrial(); trial.voice = voices[Number(speaker.value)] || null; };
-            model.onchange = () => { clearTrial(); trial.model = model.value; };
-            trialText.oninput = () => { clearTrial(); trial.text = trialText.value; };
-            $('#fv-trial-audio').onplay = () => player.stop();
+            const edited = () => { clearTrial(); lastError = ''; refreshTrialStatus(); };
+            speaker.onchange = () => { trial.voice = voices[Number(speaker.value)] || null; edited(); };
+            model.onchange = () => { trial.model = model.value; edited(); };
+            trialText.oninput = () => { trial.text = trialText.value; edited(); };
+            refreshTrialStatus();
+            recent.init().then(renderHistory);
         }
         dialog.querySelectorAll('[data-tab]').forEach(b => b.setAttribute('aria-current', String(+b.dataset.tab === tab)));
         for (const el of panel.querySelectorAll('[data-field]')) {
@@ -533,7 +600,15 @@ export function settingsPanel(settings, save, player) {
             case 'prev': return search(library.page-1);
             case 'next': return search(library.page+1);
             case 'listen': return audition(button,i);
-            case 'generateTrial': return generateTrial(button);
+            case 'generateTrial': return generateTrial();
+            case 'clearTrials':
+                if (confirm('清空本机最近试听记录？正在生成的试听完成后仍会保存。')) {
+                    clearTrial();
+                    await recent.clear();
+                    renderHistory();
+                    if (recent.temporary) status('无法确认本机存储已清空。',true);
+                }
+                return;
             case 'use':
             case 'back': {
                 const {target,top,items} = library;

@@ -6,7 +6,7 @@
     "js": "index.js",
     "css": "style.css",
     "author": "st-fish-voice",
-    "version": "1.6.0",
+    "version": "1.6.1",
     "homePage": "https://github.com/1423874838/st-fish-voice",
     "generate_interceptor": "stFishVoiceStripMarkers"
 }

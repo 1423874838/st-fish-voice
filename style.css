@@ -134,7 +134,13 @@
 #fv-panel .fv-result > div:first-child { flex:1 1 185px; }
 #fv-panel .fv-result strong { display:block; margin-bottom:4px; }
 #fv-panel .fv-selected { color:var(--accent); font-size:13px; overflow-wrap:anywhere; }
-#fv-panel #fv-trial-audio { width:100%; min-width:0; }
+#fv-panel #fv-trial-audio, #fv-panel #fv-trial-history audio { width:100%; min-width:0; }
+#fv-panel #fv-trial-history { display:grid; gap:10px; }
+#fv-panel #fv-trial-history:empty { display:none; }
+#fv-panel #fv-trial-history article { gap:6px; overflow-wrap:anywhere; }
+#fv-panel #fv-trial-history article > p:not(.fv-note) {
+    white-space:pre-wrap; max-height:6em; overflow:auto; font-size:13px; margin:4px 0;
+}
 #fv-panel #fv-trial-audio[hidden], #fv-panel #fv-trial-status:empty { display:none; }
 #fv-panel #fv-trial-status { overflow-wrap:anywhere; }
 #fv-panel .fv-listen[data-state=loading] svg { animation:fv-spin 1s linear infinite; }

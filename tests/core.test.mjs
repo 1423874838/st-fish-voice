@@ -510,3 +510,44 @@ test('trial clips isolate the chosen model and voice, apply readings, and reuse 
     assert.equal(calls[2].body.latency,'low');
     assert.equal(line.text,'[happy]愛音です！');
 });
+
+test('trial synthesis survives chat reset, including queued jobs', async t => {
+    const settings = defaults();
+    settings.fish.keys = ['mock'];
+    const player = createPlayer(settings);
+    let release, started;
+    const held = new Promise(resolve=>{ release = resolve; });
+    const ready = new Promise(resolve=>{ started = resolve; });
+    const requests = [];
+    t.mock.method(globalThis, 'fetch', async (url, opts) => {
+        requests.push(JSON.parse(opts.body).text);
+        started();
+        await held;
+        assert.equal(opts.signal.aborted,false);
+        return new Response(new Uint8Array([1,2]),{headers:{'Content-Type':'audio/wav'}});
+    });
+    const first = player.trialClip({text:'one'},'voice','s3-pro');
+    const second = player.trialClip({text:'two'},'voice','s3-pro');
+    await ready;
+    player.reset();
+    release();
+    const blobs = await Promise.all([first,second]);
+    assert.deepEqual(blobs.map(b=>b.size),[2,2]);
+    assert.deepEqual(requests,['one','two']);
+});
+
+test('trial history keeps last ten completions without IndexedDB and clears independently', async t => {
+    const {createTrialHistory} = await import('../trials.js');
+    const prev = globalThis.indexedDB;
+    globalThis.indexedDB = undefined;
+    t.after(()=>{ globalThis.indexedDB = prev; });
+    const history = createTrialHistory({},()=>{});
+    await Promise.all(Array.from({length:12},(_,i)=>history.add({
+        text:String(i),time:i,speaker:'小雨',model:'s3-pro',blob:new Blob([String(i)]),
+    })));
+    assert.equal(history.temporary,true);
+    assert.deepEqual(history.entries.map(x=>x.time),[11,10,9,8,7,6,5,4,3,2]);
+    assert.equal(await history.entries[9].blob.text(),'2');
+    await history.clear();
+    assert.equal(history.entries.length,0);
+});
