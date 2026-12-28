@@ -260,7 +260,34 @@ function wav(value = 0) {
         assert.equal((await chat()).split('FV1').length,3);
         await loc('#fv-wand').click();
         await tab(5);
-        for(const box of await loc('.fv-toggle input').all()) await box.check();
+        const highlight = loc('.fv-toggle').filter({hasText:'高亮原文播放'}).locator('input');
+        assert.equal(await highlight.isChecked(),false);
+        const original = await chat();
+        await highlight.check();
+        await click('close');
+        const quotes = loc('#chat .fv-quote');
+        await quotes.first().waitFor();
+        assert.equal(await play.count(),0);
+        assert.deepEqual(await quotes.allTextContents(),['“早安”','“早安”']);
+        assert.equal(await quotes.last().getAttribute('data-fv-speaker'),'小明');
+        await quotes.first().click();
+        await loc('.fv-quote[data-state=playing]').waitFor();
+        await page.evaluate(()=>window.firstClip=lastAudio);
+        await quotes.first().click();
+        assert.equal(await quotes.first().getAttribute('data-state'),'paused');
+        await quotes.first().press('Enter');
+        await loc('.fv-quote[data-state=playing]').waitFor();
+        assert.ok(await page.evaluate(()=>firstClip===lastAudio));
+        await loc('#fv-wand').click();
+        await tab(5);
+        await highlight.uncheck();
+        await play.first().waitFor({state:'attached'});
+        assert.equal(await quotes.count(),0);
+        assert.equal(await chat(),original);
+        for(const box of await loc('.fv-toggle input').all()) {
+            if (await box.evaluate(el=>el.closest('label').textContent.includes('高亮原文播放'))) continue;
+            await box.check();
+        }
         await click('close');
         await page.evaluate(()=>{
             ctx.chat[1].mes = source;
@@ -412,7 +439,7 @@ function wav(value = 0) {
         localize = false;
         await loc('#fv-wand').click();
         await tab(5);
-        await loc('.fv-toggle input').last().check();
+        await loc('.fv-toggle').filter({hasText:'语音自动生成'}).locator('input').check();
         assert.equal(await loc('.fv-toggle input').first().isChecked(),false);
         await click('close');
         const before = calls.length;

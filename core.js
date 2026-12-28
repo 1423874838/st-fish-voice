@@ -33,7 +33,7 @@ export function defaults() {
             { name: '隐藏思考过程', enabled: true, pattern: '<(think|thinking|reasoning)\\b[^>]*>[\\s\\S]*?<\\/\\1\\s*>', flags: 'gi' },
             { name: '忽略代码块', enabled: true, pattern: '\x60{3}[\\s\\S]*?\x60{3}', flags: 'g' },
         ],
-        autoAnalyze: false, autoAudio: false,
+        autoAnalyze: false, autoAudio: false, highlightQuotes: false,
     };
 }
 
@@ -221,7 +221,7 @@ export const withoutDirections = s => s.replace(/<\/?(?:soft|whisper|slow|fast|e
 
 export function annotate(source, filtered, lines) {
     const { text, offsets } = filtered;
-    const accepted = [];
+    const accepted = [], quotes = [];
     let cursor = 0, last = 0, result = '';
     for (const item of lines) {
         if (![item?.quote, item?.speaker, item?.text].every(x => typeof x === 'string' && x.trim())) continue;
@@ -246,12 +246,35 @@ export function annotate(source, filtered, lines) {
         result += source.slice(last, end) + makeMark(line);
         last = end;
         accepted.push(line);
+        quotes.push(quote);
     }
     if (lines.length && !accepted.length) throw Error('所有台词都与原文不符，已保留原回复。请检查预设的 quote 和 text');
-    return { body: result + source.slice(last), accepted, skipped: lines.length - accepted.length };
+    return { body: result + source.slice(last), accepted, quotes, skipped: lines.length - accepted.length };
 }
 
 export function voiceFor(settings, speaker) {
     const match = settings.voices.find(v => v.name.split(/[|｜]/).some(n => n.trim().toLowerCase() === speaker.trim().toLowerCase()));
     return match?.id.trim() || settings.fish.defaultVoice.trim();
+}
+
+// Work backwards from this marker, never from the first occurrence in the row.
+// Offsets are UTF-16 indices, like DOM Range and String.slice.
+export function quoteBounds(prefix, quote, speech = '') {
+    if (quote && prefix.endsWith(quote)) return [prefix.length-quote.length, prefix.length];
+    const visible = prefix.replace(/(?:\s|<\/ta_inner>|【\/[^【】\n]+】)*$/iu, '');
+    if (quote) {
+        for (const value of [quote, quote.replace(/<[^>]+>|\*\*|__|【\/?[^【】]+】/gu,'').trim()]) {
+            if (!value) continue;
+            const end = visible.lastIndexOf(value) + value.length;
+            if (end >= value.length && /^[\s”」』»"＂’'）)]*$/u.test(visible.slice(end)))
+                return [end-value.length, end];
+        }
+    }
+    // Old messages have no saved quote. Prefer delimited dialogue to narration.
+    const quoted = visible.match(/“[^“”]*”$|「[^「」]*」$|『[^『』]*』$|"[^"]*"$|‘[^‘’]*’$|«[^«»]*»$/u);
+    if (quoted) return [quoted.index, visible.length];
+    const spoken = withoutDirections(speech).replace(/\[[^\]]*\]/gu,'').trim();
+    if (spoken && visible.endsWith(spoken)) return [visible.length-spoken.length, visible.length];
+    const tail = visible.match(/[^\n\r\0：:】>]+$/u)?.[0].trim();
+    return tail ? [visible.length-tail.length, visible.length] : null;
 }

@@ -183,3 +183,13 @@
     #fv-panel .fv-icon { width:29px; }
     #fv-panel .fv-row:has([data-do="export"]) { flex-wrap:wrap; }
 }
+
+#chat .fv-quote {
+    cursor:pointer; color:inherit; border-radius:.22em;
+    background:rgba(83,205,185,.19); box-shadow:inset 0 -.1em rgba(83,205,185,.7);
+    -webkit-box-decoration-break:clone; box-decoration-break:clone;
+}
+#chat .fv-quote:hover, #chat .fv-quote:focus-visible { background:rgba(83,205,185,.32); }
+#chat .fv-quote[data-state=loading] { cursor:progress; text-decoration:underline dotted; }
+#chat .fv-quote[data-state=playing] { background:rgba(55,207,157,.43); }
+#chat .fv-quote[data-state=paused] { background:rgba(243,181,65,.28); box-shadow:inset 0 -.1em #d69e32; }

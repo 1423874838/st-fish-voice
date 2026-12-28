@@ -1,4 +1,4 @@
-import { defaults, strip, withoutTalkEmo, withoutDirections, filterBody, messagesFor, annotate, marks, hasMarkers } from './core.js';
+import { defaults, quoteBounds, strip, withoutTalkEmo, withoutDirections, filterBody, messagesFor, annotate, marks, hasMarkers } from './core.js';
 import { analyze } from './api.js';
 import { createPlayer } from './audio.js';
 import { settingsPanel } from './settings.js';
@@ -32,10 +32,24 @@ function initialize() {
     const settings = ctx.extensionSettings.stFishVoice ??= initial;
     settings.pronunciations ??= [];
     settings.fish.concurrency ??= 1;
+    settings.highlightQuotes ??= false;
+    let highlighted = settings.highlightQuotes;
     let ui;
     function save() {
         context().saveSettingsDebounced();
         ui?.saved();
+        if (highlighted !== settings.highlightQuotes) {
+            highlighted = settings.highlightQuotes;
+            player.stop();
+            const host = context();
+            for (const row of document.querySelectorAll('#chat .mes[mesid]')) {
+                const id = Number(row.getAttribute('mesid')), message = host.chat[id];
+                if (!reply(message) || row.querySelector('.edit_textarea') ||
+                    !hasMarkers(message.mes) && !hasMarkers(message.extra?.display_text)) continue;
+                host.updateMessageBlock(id, message);
+                draw(rowFor(id));
+            }
+        }
     }
     const controls = new WeakMap();
     const player = createPlayer(settings, i => {
@@ -61,7 +75,7 @@ function initialize() {
         const display = message.extra?.display_text;
         const source = hasMarkers(display) ? display : message.mes;
         const lines = marks(source);
-        const index = [...row.querySelectorAll('.fv-play')].indexOf(button);
+        const index = [...row.querySelectorAll('.fv-play,.fv-quote')].indexOf(button);
         line = index >= 0 ? lines[index] : null;
         if (line) {
             button.dataset.fvSpeaker = line.speaker;
@@ -80,22 +94,28 @@ function initialize() {
         button.dataset.clip = state;
         const prefix = state === 'pending' ? '正在准备语音 · ' : state === 'ready' ? '语音已就绪 · ' : '';
         button.title = prefix + line.speaker + ' · ' + line.text;
-        button.setAttribute('aria-label', '播放或停止 ' + button.title);
+        button.setAttribute('aria-label', (button.classList.contains('fv-quote') ? '播放或暂停 ' : '播放或停止 ') + button.title);
     }
     function refreshClips() {
-        document.querySelectorAll('#chat .fv-play').forEach(refreshClip);
+        document.querySelectorAll('#chat .fv-play, #chat .fv-quote').forEach(refreshClip);
     }
 
     // Delegate play clicks on document so buttons keep working even if another
     // extension or host re-render clones nodes or rewrites .mes_text innerHTML.
     document.addEventListener('click', e => {
-        const button = e.target?.closest?.('#chat .fv-play');
+        const button = e.target?.closest?.('#chat .fv-play, #chat .fv-quote');
         if (!button) return;
         const line = lineFor(button);
         if (!line) return;
         e.preventDefault();
         e.stopPropagation();
         player.play(button, line);
+    });
+
+    document.addEventListener('keydown', e => {
+        if (!e.target?.matches?.('#chat .fv-quote') || !['Enter',' '].includes(e.key)) return;
+        e.preventDefault();
+        if (!e.repeat) e.target.click();
     });
 
     function mountMenu() {
@@ -118,9 +138,12 @@ function initialize() {
     const timers = new Map();
     const rowFor = id => document.querySelector('#chat .mes[mesid="' + id + '"]');
     function playControl(line, numbered = false) {
-        const button = document.createElement('button');
-        button.type = 'button';
-        button.className = 'fv-play';
+        const button = document.createElement(highlighted ? 'span' : 'button');
+        if (highlighted) {
+            button.tabIndex = 0;
+            button.setAttribute('role','button');
+        } else button.type = 'button';
+        button.className = highlighted ? 'fv-quote' : 'fv-play';
         button.dataset.fvSpeaker = line.speaker;
         button.dataset.fvText = line.text;
         controls.set(button, line);
@@ -145,7 +168,7 @@ function initialize() {
         const walker = document.createTreeWalker(box, NodeFilter.SHOW_TEXT);
         while (walker.nextNode()) {
             const node = walker.currentNode;
-            if (node.parentElement.closest('button,textarea,style,script,pre,code,.sttts-utterance')) {
+            if (node.parentElement.closest('.fv-quote,button,textarea,style,script,pre,code,.sttts-utterance')) {
                 text += '\0';
                 continue;
             }
@@ -154,7 +177,8 @@ function initialize() {
         }
         const matches = [];
         let cursor = 0;
-        for (const line of lines) {
+        const quotes = message.extra?.fvQuotes?.[message.swipe_id ?? 0] || [];
+        for (const [i,line] of lines.entries()) {
             const raw = source.slice(line.start,line.end);
             const variants = line.payload
                 ? [raw, '<i-tts>' + line.payload + '</i-tts>', '&lt;i-tts&gt;' + line.payload + '&lt;/i-tts&gt;', line.payload]
@@ -168,17 +192,39 @@ function initialize() {
                 }
             }
             if (start < 0) continue;
-            matches.push({start,end,line});
+            const quote = quotes[i] || line.quote;
+            const bounds = highlighted && quoteBounds(text.slice(cursor,start), quote, line.text);
+            const selection = bounds && bounds.map(n => n + cursor);
+            matches.push({start,end,line,selection});
             cursor = end;
         }
         // Work backwards to preserve earlier offsets even in a shared text node.
-        for (const {start,end,line} of matches.reverse()) {
+        for (const {start,end,line,selection} of matches.reverse()) {
             const a = nodes.find(x => x.offset + x.node.length > start);
             const b = nodes.find(x => x.offset + x.node.length >= end);
             const range = document.createRange();
             range.setStart(a.node,start-a.offset);
             range.setEnd(b.node,end-b.offset);
             const control = playControl(line);
+            if (highlighted) {
+                const selected = document.createRange();
+                if (selection) {
+                    const [from,to] = selection;
+                    const first = nodes.find(x => x.offset + x.node.length > from);
+                    const last = nodes.find(x => x.offset + x.node.length >= to);
+                    selected.setStart(first.node,from-first.offset);
+                    selected.setEnd(last.node,to-last.offset);
+                }
+                range.deleteContents();
+                if (selection) {
+                    control.append(selected.extractContents());
+                    selected.insertNode(control);
+                } else if (line.payload && line.quote) {
+                    control.textContent = line.quote;
+                    range.insertNode(control);
+                }
+                continue;
+            }
             const element = a.node.parentElement.closest('i-tts');
             if (element && element.contains(b.node) && element.textContent === line.payload) element.replaceWith(control);
             else {
@@ -186,13 +232,13 @@ function initialize() {
                 range.insertNode(control);
             }
         }
-        if (!matches.length && !box.querySelector('.fv-play,.sttts-play,pre,code')) {
+        if (!highlighted && !matches.length && !box.querySelector('.fv-play,.sttts-play,pre,code')) {
             const group = document.createElement('div');
             group.className = 'fv-translated';
             for (const line of lines) group.append(playControl(line, true));
             box.append(group);
         }
-        box.querySelectorAll('.fv-play').forEach(refreshClip);
+        box.querySelectorAll('.fv-play,.fv-quote').forEach(refreshClip);
     }
 
     function draw(row) {
@@ -269,11 +315,14 @@ function initialize() {
             if (!filtered.text.trim()) throw Error('过滤后没有可分析的正文');
             const lines = await analyze(settings.llm, messagesFor(settings, start, filtered.text), ctl.signal);
             if (!valid(mes)) return;
-            const { body, accepted, skipped } = annotate(source, filtered, lines);
+            const { body, accepted, quotes, skipped } = annotate(source, filtered, lines);
             job.isCurrent = () => valid(body);
-            if (body !== mes) {
+            if (body !== mes || JSON.stringify(message.extra?.fvQuotes?.[swipe] ?? []) !== JSON.stringify(quotes)) {
                 player.stop();
                 const ctx = context(), current = ctx.chat[id];
+                current.extra ??= {};
+                current.extra.fvQuotes ??= {};
+                current.extra.fvQuotes[swipe] = quotes;
                 current.mes = body;
                 if (Array.isArray(current.swipes)) current.swipes[swipe] = body;
                 ctx.updateMessageBlock(id,current);

@@ -271,6 +271,7 @@ export function settingsPanel(settings, save, player) {
             return section('自动化', toggle(settings,'autoAnalyze','正文自动分析','新回复完成后自动发送给副 API。关闭后可用楼层右上角的麦克风手动分析。') +
                 toggle(settings,'autoAudio','语音自动生成','用 FV 手动或自动分析成功后，立即逐句生成，不自动播放。转圈表示准备中，绿色表示已就绪。关闭后首次点击时生成。') +
                 note('调用副 API 和 Fish Audio 可能产生费用。')) +
+                section('播放样式', toggle(settings,'highlightQuotes','高亮原文播放','关闭时使用原播放按钮。开启后点击高亮台词播放，再次点击暂停或继续。')) +
                 section('本地音频', note('重复播放优先复用本机缓存。缓存最多保留 160 条、共 100 MB。清除后再次生成可能产生费用。') + btn('clear','清除音频缓存','trash-can'));
         }
 

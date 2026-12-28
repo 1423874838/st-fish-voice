@@ -279,6 +279,26 @@ export function createPlayer(settings, onSwitch, warn, onClipsChanged = () => {}
 
     async function play(button, line, preview = null) {
         const same = playing?.button === button;
+        if (same && button.classList?.contains('fv-quote')) {
+            const active = playing;
+            if (button.dataset.state === 'playing') {
+                active.audio.pause();
+                button.dataset.state = 'paused';
+                button.setAttribute('aria-pressed','false');
+            } else if (button.dataset.state === 'paused') {
+                button.dataset.state = 'loading';
+                try {
+                    await active.audio.play();
+                    if (playing === active) {
+                        button.dataset.state = 'playing';
+                        button.setAttribute('aria-pressed','true');
+                    }
+                } catch (err) {
+                    if (playing === active) { stop(); warn(err.message); }
+                }
+            }
+            return;
+        }
         stop();
         if (same) return;
         const current = ticket;

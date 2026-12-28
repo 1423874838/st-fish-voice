@@ -1,7 +1,7 @@
 import { createPlayer } from '../audio.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { defaults, withoutTalkEmo, filterBody, annotate, strip, marks, makeMark, parseLines, readPreset, messagesFor } from '../core.js';
+import { defaults, quoteBounds, withoutTalkEmo, filterBody, annotate, strip, marks, makeMark, parseLines, readPreset, messagesFor } from '../core.js';
 import { endpoint, listModels, wallet, speechSpec, synthesize, searchVoices, getVoice, analyze, readLogs, clearLogs } from '../api.js';
 import { splitSpeech } from '../speech.js';
 
@@ -429,4 +429,54 @@ test('audio clip concurrency defaults to 1, respects configured value, and clamp
     const p5 = createPlayer(s, () => {}, () => {});
     await Promise.all(makeLines('c', 8).map(l => p5.clip(l)));
     assert.equal(maxInFlight, 5);
+});
+
+test('highlight anchors use accepted quotes and stay next to their own marker', () => {
+    assert.equal(defaults().highlightQuotes,false);
+    const source = '她说：“早安” 他回答：“早安”';
+    const line = {speaker:'小雨',quote:'早安',text:'[happy]おはよう'};
+    const result = annotate(source,filterBody(source,[]),[line,{...line,quote:'漏句'},line]);
+    assert.deepEqual(result.quotes,['早安','早安']);
+    assert.equal(strip(result.body),source);
+    for (const [prefix,quote,expected] of [
+        [source,'早安','早安'],[source,'“早安”','“早安”'],
+        ['前文【千早爱音】好啦！【/千早爱音】','好啦！','好啦！'],
+        ['前文【千早爱音】好啦！【/千早爱音】',null,'好啦！'],
+        ['她想<ta_inner> 晚安 </ta_inner>','晚安','晚安'],
+        ['她说：「早安」',null,'「早安」'],
+        ['前文👋你好！','👋你好！','👋你好！'],
+    ]) {
+        const [a,b] = quoteBounds(prefix,quote,line.text);
+        assert.equal(prefix.slice(a,b),expected);
+        assert.equal(a,prefix.lastIndexOf(expected));
+    }
+});
+
+test('highlight pauses and resumes the same audio while standard buttons still stop', async t => {
+    const previous = globalThis.Audio;
+    t.after(()=>{ if (previous) globalThis.Audio = previous; else delete globalThis.Audio; });
+    const instances = [];
+    globalThis.Audio = class {
+        constructor(){ instances.push(this); }
+        play(){ this.paused = false; }
+        pause(){ this.paused = true; }
+    };
+    const player = createPlayer(defaults(),()=>{},assert.fail);
+    const control = {dataset:{},isConnected:true,setAttribute(){},classList:{contains:()=>true}};
+    const click = () => player.play(control,{}, {sample:'local'});
+    await click();
+    instances[0].currentTime = 3;
+    await click();
+    assert.equal(control.dataset.state,'paused');
+    assert.ok(instances[0].paused);
+    await click();
+    assert.equal(instances.length,1);
+    assert.equal(instances[0].currentTime,3);
+    assert.equal(control.dataset.state,'playing');
+    instances[0].onended();
+    assert.equal(control.dataset.state,'idle');
+    control.classList.contains = () => false;
+    await click();
+    await click();
+    assert.equal(control.dataset.state,'idle');
 });
