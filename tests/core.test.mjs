@@ -551,3 +551,31 @@ test('trial history keeps last ten completions without IndexedDB and clears inde
     await history.clear();
     assert.equal(history.entries.length,0);
 });
+
+test('display quotes keep speaker delimiters outside the interactive text', async () => {
+    const {dialoguePart,locateRendered} = await import('../highlight.js');
+    const part = dialoguePart('【小雨】早上好！【/小雨】');
+    assert.deepEqual(part,{role:'小雨',body:'早上好！'});
+    assert.equal(dialoguePart('<ta_inner>小雨：好冷。</ta_inner>').body,'好冷。');
+    assert.deepEqual(dialoguePart('<小雨>早上好！</小雨>'),part);
+    for (const [text,anchor] of [
+        ['早上好！ 她说：“早上好！”',false],
+        ['早上好！【小雨】早上好！【/小雨】',true],
+        ['早上好！【小雨】早上好！【/小雨】',false],
+        ['“早上好！” “早上好！”',true],
+    ]) {
+        const [a,b]=locateRendered(text,part.body,anchor,part.role);
+        assert.equal(a,text.lastIndexOf(part.body));
+        assert.equal(text.slice(a,b),part.body);
+    }
+});
+
+test('display matching handles inline formatting and avoids unrelated text', async () => {
+    const {locateRendered} = await import('../highlight.js');
+    const text='旁白。👋 早\n上好！';
+    const bounds=locateRendered(text,'「👋**早上**好！」',true);
+    assert.equal(text.slice(...bounds),'👋 早\n上好！');
+    assert.equal(locateRendered('早上好！她离开了。','早上好！',true),null);
+    assert.equal(locateRendered('早上\0好！','早上好！'),null);
+    assert.equal(locateRendered('这里没有对应台词','晚安'),null);
+});

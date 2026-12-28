@@ -278,6 +278,34 @@ function wav(value = 0) {
         await quotes.first().press('Enter');
         await loc('.fv-quote[data-state=playing]').waitFor();
         assert.ok(await page.evaluate(()=>firstClip===lastAudio));
+        // A card may convert text to decorated bubbles before or after our observer.
+        await page.evaluate(()=>{
+            const m = ctx.chat[1];
+            window.beforeBubble = {mes:m.mes,extra:m.extra};
+            const q = ['【小雨】早安【/小雨】','【小明】早安【/小明】'];
+            m.mes = q[0]+'⟦FV1：小雨｜[温柔]早安⟧'+q[1]+'⟦FV1：小明｜[开心]早安⟧';
+            m.extra = {fvQuotes:{0:q}};
+            ctx.updateMessageBlock(1,m);
+        });
+        await page.waitForFunction(()=>document.querySelector('.fv-quote')?.textContent==='早安');
+        await page.evaluate(()=>{
+            const box = document.querySelector('[mesid="1"] .mes_text');
+            box.innerHTML = '旁白早安<span class="bnh" title="小雨"><button data-bnh-owned="heading">主题</button>早<strong>安</strong></span>' +
+                '<span class="custom-bnh" data-bnh-name="小明">早安</span>';
+            window.kept = box.querySelector('strong');
+        });
+        await loc('.bnh strong .fv-quote').waitFor();
+        assert.equal(await loc('[data-bnh-owned] .fv-quote').count(),0);
+        assert.equal(await loc('.custom-bnh .fv-quote').getAttribute('data-fv-speaker'),'小明');
+        assert.ok(await page.evaluate(()=>kept.isConnected));
+        await loc('.bnh strong .fv-quote').click();
+        await loc('.bnh strong .fv-quote[data-state=playing]').waitFor();
+        await loc('.bnh > .fv-quote').click();
+        await loc('.bnh strong .fv-quote[data-state=paused]').waitFor();
+        await page.evaluate(()=>{
+            Object.assign(ctx.chat[1],window.beforeBubble);
+            ctx.updateMessageBlock(1,ctx.chat[1]);
+        });
         await loc('#fv-wand').click();
         await tab(5);
         await highlight.uncheck();

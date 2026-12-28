@@ -1,3 +1,4 @@
+import { highlightDialogue } from './highlight.js';
 import { defaults, quoteBounds, strip, withoutTalkEmo, withoutDirections, filterBody, messagesFor, annotate, marks, hasMarkers } from './core.js';
 import { analyze } from './api.js';
 import { createPlayer } from './audio.js';
@@ -109,7 +110,8 @@ function initialize() {
         if (!line) return;
         e.preventDefault();
         e.stopPropagation();
-        player.play(button, line);
+        const group = quoteGroup(button);
+        player.play(group[0] || button, line);
     });
 
     document.addEventListener('keydown', e => {
@@ -117,6 +119,12 @@ function initialize() {
         e.preventDefault();
         if (!e.repeat) e.target.click();
     });
+
+    function quoteGroup(el) {
+        const index = el.dataset.fvIndex;
+        if (!index || !/^\d+$/.test(index)) return [];
+        return el.closest('.mes_text')?.querySelectorAll('.fv-quote[data-fv-index="' + index + '"]') || [];
+    }
 
     function mountMenu() {
         for (const [location, id] of [['#extensionsMenu','fv-wand'], ['#extensions_settings','fv-settings']]) {
@@ -156,10 +164,17 @@ function initialize() {
 
     function renderText(box, message) {
         const display = message.extra?.display_text;
-        const source = hasMarkers(display) ? display : message.mes;
-        if (!hasMarkers(source) || box.querySelector('textarea, .edit_textarea')) return;
+        const useOriginal = highlighted && hasMarkers(message.mes);
+        const source = useOriginal || !hasMarkers(display) ? message.mes : display;
+        if (!hasMarkers(source) || box.querySelector('.edit_textarea')) return;
         const lines = marks(source);
         if (!lines.length) return;
+        if (highlighted && lines.every(line => !line.payload)) {
+            const quotes = message.extra?.fvQuotes?.[message.swipe_id ?? 0] || [];
+            highlightDialogue(box,source,lines,quotes,playControl);
+            box.querySelectorAll('.fv-quote').forEach(refreshClip);
+            return;
+        }
 
         // Form a text index across inline markup without rebuilding the host's HTML.
         // A sentinel prevents a match from crossing another control or a code block.
@@ -421,8 +436,18 @@ function initialize() {
     }
     const observer = new MutationObserver(records => {
         const rows = new Set();
-        for (const { target, addedNodes } of records) {
-            const parent = target.closest?.('.mes[mesid]');
+        for (const { target, addedNodes, attributeName } of records) {
+            if (attributeName === 'data-state') {
+                if (target.matches('.fv-quote[data-fv-index]') && target.tabIndex === 0) {
+                    for (const part of quoteGroup(target)) {
+                        if (part !== target && part.dataset.state !== target.dataset.state)
+                            part.dataset.state = target.dataset.state;
+                    }
+                }
+                continue;
+            }
+            const element = target.nodeType === 3 ? target.parentElement : target;
+            const parent = element?.closest?.('.mes[mesid]');
             if (parent) rows.add(parent);
             else for (const node of addedNodes) {
                 if (node.matches?.('.mes[mesid]')) rows.add(node);
@@ -435,7 +460,7 @@ function initialize() {
         const chatEl = document.getElementById('chat');
         if (!chatEl || chatEl.dataset.fvObserved) return !!chatEl;
         chatEl.dataset.fvObserved = '1';
-        observer.observe(chatEl, { childList: true, subtree: true, attributes:true, attributeFilter:['mesid'] });
+        observer.observe(chatEl, { childList: true, characterData:true, subtree: true, attributes:true, attributeFilter:['mesid','data-state'] });
         return true;
     };
     observeChat();
