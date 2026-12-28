@@ -186,10 +186,21 @@
 
 #chat .fv-quote {
     cursor:pointer; color:inherit; border-radius:.22em;
-    background:rgba(83,205,185,.19); box-shadow:inset 0 -.1em rgba(83,205,185,.7);
+    background-color:rgba(255,211,48,.28); box-shadow:inset 0 -.1em #d5ab19;
     -webkit-box-decoration-break:clone; box-decoration-break:clone;
 }
-#chat .fv-quote:hover, #chat .fv-quote:focus-visible { background:rgba(83,205,185,.32); }
-#chat .fv-quote[data-state=loading] { cursor:progress; text-decoration:underline dotted; }
-#chat .fv-quote[data-state=playing] { background:rgba(55,207,157,.43); }
-#chat .fv-quote[data-state=paused] { background:rgba(243,181,65,.28); box-shadow:inset 0 -.1em #d69e32; }
+#chat .fv-quote[data-clip=pending] {
+    cursor:progress;
+    animation:fv-quote-breathe 1.8s ease-in-out infinite;
+}
+@keyframes fv-quote-breathe {
+    0%, 100% { background-color:rgba(255,211,48,.18); box-shadow:inset 0 -.1em #d5ab19; }
+    50% { background-color:rgba(255,211,48,.52); box-shadow:inset 0 -.1em #f3c322, 0 0 .38em rgba(255,211,48,.42); }
+}
+@media (prefers-reduced-motion: reduce) {
+    #chat .fv-quote[data-clip=pending] { animation:none; text-decoration:underline dotted; }
+}
+#chat .fv-quote[data-clip=ready] { background-color:rgba(55,207,133,.26); box-shadow:inset 0 -.1em #36b879; }
+#chat .fv-quote[data-state=playing] { background-color:rgba(55,207,133,.45); }
+#chat .fv-quote[data-state=paused] { box-shadow:inset 0 -.14em #df9731; }
+#chat .fv-quote:hover, #chat .fv-quote:focus-visible { outline:1px solid currentColor; outline-offset:1px; }
