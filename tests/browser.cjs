@@ -489,6 +489,14 @@ function wav(value = 0) {
         const firstPost = page.waitForRequest(r=>r.url().endsWith('/v1/tts') && r.method()==='POST');
         await loc('.fv-analyze').click();
         await firstPost;
+        // A host refresh of this chat while backgrounded must keep the in-flight clip and queue.
+        await page.evaluate(()=>{
+            Object.defineProperty(document,'hidden',{value:true,configurable:true});
+            document.dispatchEvent(new Event('visibilitychange'));
+            emit('CHAT_CHANGED');
+            delete document.hidden;
+            document.dispatchEvent(new Event('visibilitychange'));
+        });
         assert.equal(await page.evaluate(()=>window.lastAudio),null);
         assert.equal(await play.first().getAttribute('data-clip'),'pending');
         await play.first().click();

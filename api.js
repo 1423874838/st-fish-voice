@@ -1,3 +1,4 @@
+import { runGeneration } from './lifecycle.js';
 import { parseLines, voiceFor } from './core.js';
 import { limit, correctPronunciation } from './speech.js';
 
@@ -17,7 +18,15 @@ function serviceError(status, detail, key) {
     return Object.assign(Error('HTTP ' + status + ' · ' + message), { quota, status });
 }
 
-async function request(config, url, key, { body, model, signal, timeout = 90000, backend = false } = {}) {
+function request(config, url, key, options = {}) {
+    if (options.model || (options.backend && options.body?.messages)) {
+        return runGeneration(signal => sendRequest(config,url,key,{...options,signal,timeout:0}),
+            options.signal, options.timeout ?? 90000);
+    }
+    return sendRequest(config,url,key,options);
+}
+
+async function sendRequest(config, url, key, { body, model, signal, timeout = 90000, backend = false } = {}) {
     const headers = backend ? { ...globalThis.SillyTavern.getContext().getRequestHeaders() } : {};
     if (body) headers['Content-Type'] = 'application/json';
     if (key && !backend) headers.Authorization = 'Bearer ' + key;
@@ -30,7 +39,7 @@ async function request(config, url, key, { body, model, signal, timeout = 90000,
     const ctl = new AbortController();
     const abort = () => ctl.abort();
     signal?.addEventListener('abort', abort);
-    const timer = setTimeout(abort, timeout);
+    const timer = timeout ? setTimeout(abort, timeout) : null;
     try {
         if (signal?.aborted) ctl.abort();
         const response = await fetch(url, {
@@ -51,12 +60,16 @@ async function request(config, url, key, { body, model, signal, timeout = 90000,
             return result;
         }
         const blob = await response.blob();
-        if (!blob.size) throw Error('Fish Audio 返回了空音频');
+        if (!blob.size) throw Object.assign(Error('Fish Audio 返回了空音频'),{transport:true});
         return blob;
     } catch (err) {
         if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
         if (ctl.signal.aborted) throw Error('请求超时，请稍后重试');
-        if (err instanceof TypeError) throw Error(backend ? '无法连接酒馆对话补全后端' : '连接失败，请检查地址、网络、跨域限制与代理设置');
+        const network = /network request failed|failed to fetch|connection reset|connection closed|request aborted|connection timed out|error sending request for url/i;
+        if (err instanceof TypeError || err.name === 'NetworkError' ||
+            ((!err.status || err.status === 500) && network.test(err.message))) {
+            throw Object.assign(Error(backend ? '无法连接酒馆对话补全后端' : '连接失败，请检查地址、网络、跨域限制与代理设置'), {transport:true});
+        }
         if (err instanceof SyntaxError) throw Error('接口未返回 JSON，请检查 Base URL');
         throw err;
     } finally {

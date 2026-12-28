@@ -135,7 +135,7 @@ function sha256Fallback(data) {
     return [h0,h1,h2,h3,h4,h5,h6,h7].map(x => x.toString(16).padStart(8,'0')).join('');
 }
 
-async function digest(value) {
+export async function digest(value) {
     const encoded = new TextEncoder().encode(value);
     if (globalThis.crypto?.subtle) {
         try {

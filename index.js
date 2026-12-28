@@ -1,3 +1,4 @@
+import { batchIdentity, createCheckpoints } from './checkpoints.js';
 import { highlightDialogue } from './highlight.js';
 import { defaults, quoteBounds, strip, withoutTalkEmo, withoutDirections, filterBody, messagesFor, annotate, marks, hasMarkers } from './core.js';
 import { analyze } from './api.js';
@@ -142,6 +143,8 @@ function initialize() {
         }
     }
 
+    const checkpoints = createCheckpoints();
+    let activeChat = ctx.chatId ?? ctx.chat;
     const pending = new Map();
     const timers = new Map();
     const rowFor = id => document.querySelector('#chat .mes[mesid="' + id + '"]');
@@ -300,7 +303,7 @@ function initialize() {
         }
     }
 
-    async function run(id, automatic) {
+    async function run(id, automatic, resume = null) {
         const start = context();
         const message = start.chat[id];
         if (!reply(message) || pending.has(id)) return;
@@ -308,6 +311,7 @@ function initialize() {
         timers.delete(id);
         const { mes, send_date, name:author } = message;
         const chatId = start.chatId;
+        activeChat = chatId ?? start.chat;
         const swipe = message.swipe_id ?? 0;
         const editing = () => !!rowFor(id)?.querySelector('.edit_textarea');
         if (editing()) return report('请先保存正在编辑的回复');
@@ -322,34 +326,49 @@ function initialize() {
         };
         const name = settings.presets[settings.preset].name;
         const job = { ctl, progress:'正在分析对白（' + name + '）', isCurrent:() => valid(mes) };
+        let checkpoint;
         pending.set(id,job);
         draw(rowFor(id));
         try {
-            const source = withoutTalkEmo(strip(mes));
-            const filtered = filterBody(source, settings.rules);
-            if (!filtered.text.trim()) throw Error('过滤后没有可分析的正文');
-            const lines = await analyze(settings.llm, messagesFor(settings, start, filtered.text), ctl.signal);
-            if (!valid(mes)) return;
-            const { body, accepted, quotes, skipped } = annotate(source, filtered, lines);
-            job.isCurrent = () => valid(body);
-            if (body !== mes || JSON.stringify(message.extra?.fvQuotes?.[swipe] ?? []) !== JSON.stringify(quotes)) {
-                player.stop();
-                const ctx = context(), current = ctx.chat[id];
-                current.extra ??= {};
-                current.extra.fvQuotes ??= {};
-                current.extra.fvQuotes[swipe] = quotes;
-                current.mes = body;
-                if (Array.isArray(current.swipes)) current.swipes[swipe] = body;
-                ctx.updateMessageBlock(id,current);
-                draw(rowFor(id));
-                void persist(ctx);
+            let body = mes, accepted;
+            if (resume) {
+                accepted = marks(mes);
+            } else {
+                const source = withoutTalkEmo(strip(mes));
+                const filtered = filterBody(source, settings.rules);
+                if (!filtered.text.trim()) throw Error('过滤后没有可分析的正文');
+                const lines = await analyze(settings.llm, messagesFor(settings, start, filtered.text), ctl.signal);
+                if (!valid(mes)) return;
+                const result = annotate(source, filtered, lines);
+                body = result.body;
+                accepted = result.accepted;
+                const { quotes, skipped } = result;
+                job.isCurrent = () => valid(body);
+                if (body !== mes || JSON.stringify(message.extra?.fvQuotes?.[swipe] ?? []) !== JSON.stringify(quotes)) {
+                    player.stop();
+                    const ctx = context(), current = ctx.chat[id];
+                    current.extra ??= {};
+                    current.extra.fvQuotes ??= {};
+                    current.extra.fvQuotes[swipe] = quotes;
+                    current.mes = body;
+                    if (Array.isArray(current.swipes)) current.swipes[swipe] = body;
+                    ctx.updateMessageBlock(id,current);
+                    draw(rowFor(id));
+                    void persist(ctx);
+                }
+                if (!valid(body)) return;
+                if (!automatic || skipped) report('预设「' + name + '」已识别 ' + accepted.length + ' 句对白' +
+                    (skipped ? '，跳过 ' + skipped + ' 条无法匹配的结果' : ''), skipped ? 'warning' : 'info');
             }
-            if (!valid(body)) return;
-            if (!automatic || skipped) report('预设「' + name + '」已识别 ' + accepted.length + ' 句对白' +
-                (skipped ? '，跳过 ' + skipped + ' 条无法匹配的结果' : ''), skipped ? 'warning' : 'info');
             if (!settings.autoAudio || !accepted.length) return;
+            const indices = resume ? [...new Set(resume.remaining)].filter(i=>Number.isInteger(i) && i>=0 && i<accepted.length)
+                : accepted.map((_,i)=>i);
+            if (!indices.length) return;
+            const token = resume?.token ?? await batchIdentity(chatId,id,context().chat[id],settings);
+            if (!valid(body) || !settings.autoAudio) return;
+            checkpoint = checkpoints.track(id,token,indices);
             const limit = Math.min(5, Math.max(1, Math.floor(Number(settings.fish?.concurrency)) || 1));
-            let failed = 0, completed = 0, nextIndex = 0, fatal = null;
+            let failed = 0, completed = accepted.length - indices.length, nextIndex = 0, fatal = null;
             const updateProgress = () => {
                 job.progress = '生成语音 ' + Math.min(completed + 1, accepted.length) + ' / ' + accepted.length;
                 draw(rowFor(id));
@@ -358,34 +377,37 @@ function initialize() {
             const worker = async () => {
                 while (!fatal) {
                     if (!valid(body) || !settings.autoAudio) return;
-                    const i = nextIndex++;
-                    if (i >= accepted.length) return;
+                    if (nextIndex >= indices.length) return;
+                    const i = indices[nextIndex++];
                     try {
                         await player.clip(accepted[i]);
+                        checkpoint.done(i);
                         completed++;
                         if (!fatal && valid(body)) updateProgress();
                     } catch (err) {
-                        if (err.name === 'AbortError') return;
+                        if (err.name === 'AbortError') { fatal = err; return; }
                         const lineError = [400,404,422].includes(err.status) &&
                             /reference|voice[_ ]?id|音色|\btext\b|文本/i.test(err.message);
-                        if (!lineError) {
+                        if (!lineError && !err.interruption) {
                             if (!fatal) fatal = Error('预生成在第 ' + (i+1) + ' 句停止：' + err.message);
                             return;
                         }
                         if (!failed) report('第 ' + (i+1) + ' 句预生成失败：' + err.message);
+                        checkpoint.done(i);
                         failed++;
                         completed++;
                         if (!fatal && valid(body)) updateProgress();
                     }
                 }
             };
-            await Promise.all(Array.from({ length: Math.min(limit, accepted.length) }, worker));
+            await Promise.all(Array.from({ length: Math.min(limit, indices.length) }, worker));
             if (fatal) throw fatal;
             if (failed && valid(body)) report(failed + ' 句合成失败，可点击对应按钮重试');
-            else if (valid(body)) report('该层 ' + accepted.length + ' 句语音已就绪','success');
+            else if (completed === accepted.length && valid(body)) report('该层 ' + accepted.length + ' 句语音已就绪','success');
         } catch (err) {
             if (err.name !== 'AbortError' && !ctl.signal.aborted) report(err.message, 'error');
         } finally {
+            checkpoint?.finish();
             if (pending.get(id) === job) pending.delete(id);
             draw(rowFor(id));
         }
@@ -412,6 +434,20 @@ function initialize() {
         player.reset();
     }
 
+    async function resumeBatches() {
+        if (!settings.autoAudio || document.hidden) return;
+        const start = context(), chatId = start.chatId;
+        if (!chatId) return;
+        for (const item of [...checkpoints.initial]) {
+            const message = start.chat[item.id];
+            if (!reply(message) || !hasMarkers(message.mes)) continue;
+            const body = message.mes;
+            const token = await batchIdentity(chatId,item.id,message,settings);
+            if (token !== item.token || context().chatId !== chatId ||
+                context().chat[item.id]?.mes !== body || !settings.autoAudio || document.hidden) continue;
+            if (checkpoints.take(item) && !pending.has(item.id)) void run(item.id,true,item);
+        }
+    }
     const scan = () => {
         mountMenu();
         document.querySelectorAll('#chat .mes[mesid]').forEach(draw);
@@ -419,8 +455,26 @@ function initialize() {
     const events = ctx.eventTypes ?? ctx.event_types;
     const on = (key, fn) => { if (events[key]) ctx.eventSource.on(events[key],fn); };
     on('MESSAGE_RECEIVED',received);
-    on('CHAT_CHANGED', () => { cancelAll(); ui.clearLog(); scan(); });
-    on('APP_READY',scan);
+    function syncChat() {
+        const current = context();
+        const id = current.chatId ?? current.chat;
+        if (id !== activeChat) {
+            cancelAll();
+            ui.clearLog();
+        }
+        activeChat = id;
+        scan();
+        void resumeBatches();
+    }
+    on('CHAT_CHANGED',syncChat);
+    on('APP_READY',syncChat);
+    function foreground() {
+        if (document.hidden) return;
+        refreshClips();
+        void resumeBatches();
+    }
+    document.addEventListener('visibilitychange',foreground);
+    window.addEventListener('pageshow',foreground);
     for (const event of ['MESSAGE_SWIPED','MESSAGE_EDITED','MESSAGE_DELETED']) {
         on(event, id => {
             id = Number(id);
@@ -465,6 +519,7 @@ function initialize() {
     };
     observeChat();
     scan();
+    void resumeBatches();
     if (!document.getElementById('fv-wand') || !document.getElementById('chat')) {
         const late = new MutationObserver(() => {
             mountMenu();

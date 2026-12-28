@@ -579,3 +579,138 @@ test('display matching handles inline formatting and avoids unrelated text', asy
     assert.equal(locateRendered('早上\0好！','早上好！'),null);
     assert.equal(locateRendered('这里没有对应台词','晚安'),null);
 });
+
+function lifecycleDocument(t) {
+    const previous = globalThis.document;
+    const doc = Object.assign(new EventTarget(),{hidden:false,defaultView:new EventTarget()});
+    globalThis.document = doc;
+    t.after(()=>{ if (previous) globalThis.document = previous; else delete globalThis.document; });
+    return hidden => { doc.hidden = hidden; doc.dispatchEvent(new Event('visibilitychange')); };
+}
+
+test('background time does not expire or replay a healthy generation request', async t => {
+    const hide = lifecycleDocument(t);
+    const {runGeneration} = await import('../lifecycle.js');
+    let count = 0, release;
+    const task = runGeneration(signal=>{
+        count++;
+        return new Promise((resolve,reject)=>{
+            release = resolve;
+            signal.addEventListener('abort',()=>reject(signal.reason));
+        });
+    },undefined,25);
+    hide(true);
+    await new Promise(r=>setTimeout(r,60));
+    hide(false);
+    release('ok');
+    assert.equal(await task,'ok');
+    assert.equal(count,1);
+});
+
+test('Fish recovers a dropped request after background and shares the retried clip',async t=>{
+    const hide = lifecycleDocument(t);
+    const settings=defaults();
+    settings.fish.keys=['mock'];
+    const p=createPlayer(settings);
+    const line={speaker:'小雨',text:'おはよう'};
+    let count=0;
+    t.mock.method(globalThis,'fetch',async()=>{
+        if (++count===1) {
+            hide(true);
+            setTimeout(()=>hide(false),15);
+            throw new TypeError('Failed to fetch');
+        }
+        return new Response(new Uint8Array([1]),{headers:{'Content-Type':'audio/mpeg'}});
+    });
+    const [one,two]=await Promise.all([p.clip(line),p.clip(line)]);
+    assert.equal(one,two);
+    assert.equal(p.status(line),'ready');
+    assert.equal(count,2);
+});
+
+test('recovery stops on deliberate cancellation and never retries refused requests',async t=>{
+    const hide = lifecycleDocument(t);
+    const {runGeneration}=await import('../lifecycle.js');
+    const ctl=new AbortController();
+    let attempts=0;
+    const lost=runGeneration(async()=>{
+        attempts++;
+        hide(true);
+        throw new DOMException('interrupted','AbortError');
+    },ctl.signal,90000);
+    await new Promise(r=>setTimeout(r,12));
+    ctl.abort();
+    await assert.rejects(lost,{name:'AbortError'});
+    hide(false);
+    assert.equal(attempts,1);
+    for(const status of [401,402,403,422,429]){
+        let requests=0;
+        await assert.rejects(runGeneration(async()=>{
+            requests++; hide(true); hide(false);
+            throw Object.assign(Error('refused'),{status});
+        },undefined,100),{status});
+        assert.equal(requests,1);
+    }
+});
+
+test('interrupted generation retries are bounded',async t=>{
+    const hide=lifecycleDocument(t);
+    const {runGeneration}=await import('../lifecycle.js');
+    let attempts=0;
+    await assert.rejects(runGeneration(async()=>{
+        if (++attempts===1) { hide(true); hide(false); }
+        throw Object.assign(Error('gateway'),{status:503});
+    },undefined,5000),{interruption:true});
+    assert.equal(attempts,3);
+});
+
+test('reload records only unfinished indices and verifies chat, swipe, text, and settings', async t=>{
+    const {createCheckpoints,batchIdentity}=await import('../checkpoints.js');
+    const previous=globalThis.sessionStorage;
+    t.after(()=>{ if (previous) globalThis.sessionStorage=previous; else delete globalThis.sessionStorage; });
+    const data=new Map();
+    globalThis.sessionStorage={getItem:k=>data.get(k), setItem:(k,v)=>data.set(k,v),removeItem:k=>data.delete(k)};
+    const s=defaults(), m={mes:'sensitive dialogue',name:'雨',send_date:'one',swipe_id:2};
+    s.fish.keys=['privateKey'];
+    const token=await batchIdentity('room',1,m,s);
+    const tracker=createCheckpoints().track(1,token,[0,1,2,3]);
+    tracker.done(1); tracker.done(0);
+    assert.doesNotMatch([...data.values()].join(''),/privateKey|sensitive|room/);
+    const restored=createCheckpoints();
+    const item=restored.initial[0];
+    assert.deepEqual(item.remaining,[2,3]);
+    assert.equal(item.token,await batchIdentity('room',1,m,s));
+    assert.notEqual(token,await batchIdentity('room',1,{...m,mes:'changed'},s));
+    assert.notEqual(token,await batchIdentity('room',1,{...m,swipe_id:3},s));
+    assert.notEqual(token,await batchIdentity('other',1,m,s));
+    s.fish.model='other';
+    assert.notEqual(token,await batchIdentity('room',1,m,s));
+    assert.ok(restored.take(item));
+    assert.equal(restored.take(item),false);
+    assert.equal(data.size,0);
+});
+
+test('foreground waits for connectivity without spending retries while offline',async t=>{
+    const hide=lifecycleDocument(t);
+    const {runGeneration}=await import('../lifecycle.js');
+    const win=document.defaultView;
+    win.navigator={onLine:false};
+    let attempts=0;
+    const task=runGeneration(async()=>{
+        if (++attempts===1) {
+            hide(true);
+            throw Object.assign(Error('offline'),{transport:true});
+        }
+        return 'ok';
+    },undefined,1000);
+    await new Promise(r=>setTimeout(r,10));
+    hide(false);
+    await new Promise(r=>setTimeout(r,15));
+    hide(false);
+    await new Promise(r=>setTimeout(r,15));
+    assert.equal(attempts,1);
+    win.navigator.onLine=true;
+    win.dispatchEvent(new Event('online'));
+    assert.equal(await task,'ok');
+    assert.equal(attempts,2);
+});
