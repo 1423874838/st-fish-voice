@@ -9,7 +9,7 @@ export async function batchIdentity(chatId,id,message,settings) {
     if (!chatId) return null;
     const {keys,active,concurrency,...audio} = settings.fish;
     return digest(JSON.stringify([chatId,id,message.name,message.send_date,message.swipe_id ?? 0,
-        message.mes,audio,settings.voices,settings.pronunciations]));
+        message.mes,audio,settings.voices]));
 }
 
 export function createCheckpoints() {

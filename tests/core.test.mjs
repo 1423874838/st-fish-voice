@@ -1,7 +1,7 @@
 import { createPlayer } from '../audio.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { defaults, quoteBounds, withoutTalkEmo, filterBody, annotate, strip, marks, makeMark, parseLines, readPreset, messagesFor } from '../core.js';
+import { defaults, quoteBounds, withoutTalkEmo, filterBody, annotate, strip, marks, makeMark, parseLines, readPreset, messagesFor, defaultPreset, presetMessages, pronunciationEntry } from '../core.js';
 import { endpoint, listModels, wallet, speechSpec, synthesize, searchVoices, getVoice, analyze, readLogs, clearLogs } from '../api.js';
 import { splitSpeech } from '../speech.js';
 
@@ -274,22 +274,53 @@ test('Fish proxy mode remains independent of the secondary API', async t => {
     assert.equal(b.credentials,'omit');
 });
 
-test('pronunciations use longest literal once and skip directions, empty and disabled rules', () => {
+test('every preset gets one live system entry with literal, ordered, complete readings', () => {
     const s = defaults();
-    const line = {speaker:'愛音', text:'[soft, teasing]<soft>千早愛音、愛音、愛音</soft>[break]soft A+B a+b'};
+    s.presets.push(defaultPreset(), readPreset(s.presets[0]),
+        readPreset({name:'导入',entries:[{role:'user',content:'台词'}]}));
+    const ctx = { name1:'我', name2:'愛音' };
+    const body = '“愛音，A+B。”';
+    const templates = structuredClone(s.presets);
+    const heading = '输出时，原对白中的内容必须严格遵循以下规则进行替换：';
+    assert.equal(pronunciationEntry().content,heading);
     s.pronunciations = [
-        {word:'千早',reading:'ちはや'}, {word:'千早愛音',reading:'ちはや あのん'},
-        {word:'愛音',reading:'skip',enabled:false}, {word:'愛音',reading:'あのん'},
-        {word:'愛音',reading:'second'}, {word:'あのん',reading:'nested'},
-        {word:'soft',reading:'優しく'}, {word:'break',reading:'休'},
-        {word:'A+B',reading:'$&'}, {word:'',reading:'x'}, {word:'、',reading:' '},
+        {word:' 愛音 ',reading:' あのん '}, {word:'skip',reading:'off',enabled:false},
+        {word:'',reading:'x'}, {word:'、',reading:' '},
+        {word:'A+B',reading:'$&'}, {word:'{{char}}',reading:'<b>原词</b>'},
     ];
-    assert.equal(speechSpec(s,line).body.text,'[soft, teasing]<soft>ちはや あのん、あのん、あのん</soft>[break]優しく $& a+b');
-    delete s.pronunciations;
-    assert.equal(speechSpec(s,line).body.text,line.text);
+    const expected = {role:'system',content:heading+'\n愛音→あのん\nA+B→$&\n{{char}}→<b>原词</b>'};
+    for (const [i,preset] of s.presets.entries()) {
+        s.preset=i;
+        const messages = messagesFor(s,ctx,body);
+        assert.deepEqual(messages.at(-2),expected);
+        assert.equal(messages.filter(m=>m.content.startsWith(heading)).length,1);
+        assert.deepEqual(messages.slice(0,-1),presetMessages(preset,ctx,pronunciationEntry(s.pronunciations)));
+        const payload = JSON.parse(messages.at(-1).content);
+        assert.equal(payload.正文,body);
+        assert.match(payload.读音修正范围,/text.*quote.*speaker/);
+    }
+    assert.deepEqual(s.presets,templates);
+    s.pronunciations[0].reading='アノン';
+    s.pronunciations.reverse();
+    assert.equal(messagesFor(s,ctx,body).at(-2).content,heading+'\n{{char}}→<b>原词</b>\nA+B→$&\n愛音→アノン');
+    s.pronunciations.length = 0;
+    assert.deepEqual(messagesFor(s,ctx,body).at(-2),{role:'user',content:'台词'});
 });
 
-test('audio cache follows edited readings and reuses original on removal', async t => {
+test('corrected text keeps the original quote and voice, with no second substitution at synthesis', () => {
+    const s = defaults(), source = '愛音说：“愛音来了！”';
+    s.voices.push({name:'愛音',id:'anon'});
+    s.pronunciations = [{word:'愛音',reading:'あのん'},{word:'あのん',reading:'nested'}];
+    const text = '[happy]あのん来了！';
+    const result = annotate(source,filterBody(source,[]),[{quote:'“愛音来了！”',speaker:'愛音',text}]);
+    assert.deepEqual(result.quotes,['“愛音来了！”']);
+    assert.equal(strip(result.body),source);
+    const request = speechSpec(s,marks(result.body)[0]).body;
+    assert.equal(request.text,text);
+    assert.equal(request.reference_id,'anon');
+});
+
+test('audio cache follows actual speech, independent of dictionary edits', async t => {
     const s = defaults(), calls = [];
     s.fish.keys = ['test'];
     const line = Object.freeze({speaker:'愛音',text:'[happy]愛音です！'});
@@ -300,15 +331,12 @@ test('audio cache follows edited readings and reuses original on removal', async
     const player = createPlayer(s);
     await player.clip(line);
     s.pronunciations.push({word:'愛音',reading:'あのん'});
-    assert.equal(player.status(line),'idle');
-    await player.clip(line);
+    assert.equal(player.status(line),'ready');
     await player.clip(line);
     s.pronunciations[0].reading = 'アノン';
     await player.clip(line);
-    s.pronunciations.pop();
-    assert.equal(player.status(line),'ready');
-    await player.clip(line);
-    assert.deepEqual(calls,[line.text,'[happy]あのんです！','[happy]アノンです！']);
+    await player.clip({...line,text:'[happy]アノンです！'});
+    assert.deepEqual(calls,[line.text,'[happy]アノンです！']);
 });
 
 test('audio cache survives reload via ArrayBuffer IDB storage, works without crypto.subtle, and hydrates ready status', async t => {
@@ -481,7 +509,7 @@ test('highlight pauses and resumes the same audio while standard buttons still s
     assert.equal(control.dataset.state,'idle');
 });
 
-test('trial clips isolate the chosen model and voice, apply readings, and reuse matching audio only', async t => {
+test('trial clips isolate the chosen model and voice, keep the typed text, and reuse matching audio only', async t => {
     const s = defaults();
     s.fish.keys = ['test'];
     s.fish.defaultVoice = 'default-id';
@@ -495,14 +523,14 @@ test('trial clips isolate the chosen model and voice, apply readings, and reuse 
         return new Response(new Uint8Array([calls.length]),{headers:{'Content-Type':'audio/wav'}});
     });
     const player = createPlayer(s);
-    const a = await player.clip(line,'anon-id','s2.1-pro-free');
+    const a = await player.trialClip(line,'anon-id','s2.1-pro-free');
     assert.equal(s.fish.model,'s3-pro');
     assert.equal(s.fish.latency,'low');
     assert.equal(calls[0].body.latency,'balanced');
     assert.equal(calls[0].body.prosody,undefined);
-    assert.equal(calls[0].body.text,'[happy]あのんです！');
-    assert.equal(await player.clip(line,'anon-id','s2.1-pro-free'),a);
-    await player.clip(line,'default-id','s2.1-pro-free');
+    assert.equal(calls[0].body.text,line.text);
+    assert.equal(await player.trialClip(line,'anon-id','s2.1-pro-free'),a);
+    await player.trialClip(line,'default-id','s2.1-pro-free');
     await player.clip(line);
     assert.deepEqual(calls.map(c=>[c.model,c.body.reference_id]),[
         ['s2.1-pro-free','anon-id'],['s2.1-pro-free','default-id'],['s3-pro','anon-id'],
@@ -683,6 +711,8 @@ test('reload records only unfinished indices and verifies chat, swipe, text, and
     assert.notEqual(token,await batchIdentity('room',1,{...m,mes:'changed'},s));
     assert.notEqual(token,await batchIdentity('room',1,{...m,swipe_id:3},s));
     assert.notEqual(token,await batchIdentity('other',1,m,s));
+    s.pronunciations.push({word:'雨',reading:'あめ'});
+    assert.equal(token,await batchIdentity('room',1,m,s));
     s.fish.model='other';
     assert.notEqual(token,await batchIdentity('room',1,m,s));
     assert.ok(restored.take(item));

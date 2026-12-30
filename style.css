@@ -153,6 +153,14 @@
 #fv-panel .fv-status { padding:11px 20px; background:#193537; color:var(--accent); overflow-wrap:anywhere; }
 #fv-panel .fv-bad { color:#ffbbb5; background:#442831; }
 #fv-panel pre { white-space:pre-wrap; word-break:break-word; margin:0; padding:12px; background:var(--field); }
+#fv-panel .fv-readings { border-color:#d6ae42; background:#302919; color:#ffdb70; }
+#fv-panel .fv-readings .fv-row { justify-content:space-between; align-items:center; flex-wrap:wrap; }
+#fv-panel .fv-readings button { color:inherit; border-color:#947633; background:#443718; }
+#fv-panel .fv-readings .fv-note { color:#dbc991; }
+#fv-panel .fv-readings pre, #fv-panel #fv-reading-preview {
+    color:#ffe28a; background:#211e14; border-radius:8px; font-family:inherit; line-height:1.7;
+    max-height:32vh; overflow:auto; user-select:text;
+}
 #fv-panel #fv-log, #fv-panel #fv-preset-preview { max-height:45vh; overflow:auto; font:13px/1.6 monospace; user-select:text; }
 #fv-settings { width:fit-content; gap:8px; }
 #chat .fv-analyze:not(.fa-spin)::after {

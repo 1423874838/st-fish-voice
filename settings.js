@@ -1,6 +1,5 @@
 import { createTrialHistory } from './trials.js';
-import { correctPronunciation } from './speech.js';
-import { defaultPreset, readPreset, filterBody, presetMessages } from './core.js';
+import { defaultPreset, readPreset, filterBody, presetMessages, pronunciationEntry } from './core.js';
 import { listModels, wallet, searchVoices, getVoice, readLogs, clearLogs } from './api.js';
 
 const engines = ['s3-pro','s3-pro-free','s2.1-pro','s2.1-pro-free','s2-pro','drama-3','s1'];
@@ -11,7 +10,7 @@ const tabs = [
     ['预设', 'layer-group', '启用的条目将按顺序发送，最后附上过滤后的正文。'],
     ['正则', 'filter', '按顺序剔除无需分析的文本，聊天原文会保留。'],
     ['其他设置', 'sliders', '决定何时调用服务，管理本机的语音缓存。'],
-    ['读音修正', 'book', '仅在生成音频时替换台词中的词语，聊天原文和配音标记保持不变。'],
+    ['读音修正', 'book', '所有预设共用这份词表。副 API 分析时会收到启用的规则，仅修正朗读文本。'],
     ['试听', 'play', '选择说话人和模型，直接合成输入的台词。试听不会改变剧情配音模型，也不会写入聊天。'],
 ];
 const paths = {
@@ -360,6 +359,7 @@ export function settingsPanel(settings, save, player) {
 
         function prompts() {
             const p = preset();
+            const readings = pronunciationEntry(pronunciations);
             return section('当前预设', row(select(settings,'preset','使用预设',presets.map((x,i) => [i,x.name]),true) +
                 mini('copy','另存副本','copy') + mini('removePreset','删除预设','trash-can',presets.length===1)) +
                 input(p,'name','预设名称') +
@@ -372,6 +372,11 @@ export function settingsPanel(settings, save, player) {
                     row(toggle(entry,'enabled','启用') + order(i,p.entries.length)) +
                     row(input(entry,'name','条目名称') + select(entry,'role','角色',[['system','系统'],['user','用户'],['assistant','助手']])) +
                     `<label>内容<textarea rows="5" ${bind(entry,'content')}></textarea></label>`,i)).join('') +
+                    '<article class="fv-readings">' +
+                    row('<strong>读音修正 · 系统</strong><button type="button" data-tab="6">编辑词表</button>') +
+                    '<pre>' + esc(readings.content) + '</pre>' +
+                    note(readings.hasRules ? '所有预设自动同步，仅修改 text。原文 quote 和说话人 speaker 保持不变。' :
+                        '暂无有效规则。填写并启用后，分析时会自动发送给副 API。') + '</article>' +
                     btn('entry','添加条目','plus',true) + note('quote 用原文定位，speaker 选择音色，text 用于朗读，可按预设翻译和添加语气标签。'));
         }
 
@@ -386,13 +391,12 @@ export function settingsPanel(settings, save, player) {
         }
 
         function readings() {
-            return section('词语与读音', note('按原文匹配，区分大小写。优先匹配长词，同名词使用第一条启用的读音。空白条目会跳过。') +
+            return section('词语与读音', note('按列表顺序同步，跳过停用或未填完整的条目。修改后请重新分析需要更新的旧楼层。') +
                 pronunciations.map((entry,i) => card(
                     row(toggle(entry,'enabled','启用') + order(i,pronunciations.length)) +
                     grid(input(entry,'word','原词','千早爱音') + input(entry,'reading','替换读音','ちはや あのん')),i)).join('') +
                 btn('reading','添加条目','plus',true)) +
-                section('本地测试', '<label>测试台词<textarea rows="3" id="fv-sample" placeholder="[happy]千早爱音です！"></textarea></label>' +
-                    btn('previewReading','预览修正结果','eye') + '<pre id="fv-output" hidden></pre>');
+                section('预设条目预览', '<pre id="fv-reading-preview">' + esc(pronunciationEntry(pronunciations).content) + '</pre>');
         }
 
         function trialPanel() {
@@ -407,7 +411,7 @@ export function settingsPanel(settings, save, player) {
                     '<label>语音模型<select id="fv-trial-model">' +
                     modelList.map(m => option(m,m,trial.model || fish.model.trim())).join('') + '</select></label>') +
                 '<label>试听文本<textarea id="fv-trial-text" rows="5" placeholder="[happy]おはよう！今日もいい天気だね。"></textarea></label>' +
-                note('支持情绪标签和读音修正。使用音频 API 的配置，首次合成可能消耗额度。') +
+                note('支持情绪标签。试听直接合成输入的文本，不经过副 API 或读音修正，首次合成可能消耗额度。') +
                 btn('generateTrial','生成并试听','play',true) +
                 '<div id="fv-trial-status" role="status" class="fv-note"></div>' +
                 '<audio id="fv-trial-audio" aria-label="试听音频" controls hidden></audio>') +
@@ -435,7 +439,7 @@ export function settingsPanel(settings, save, player) {
             refreshTrialStatus();
             recent.init().then(renderHistory);
         }
-        dialog.querySelectorAll('[data-tab]').forEach(b => b.setAttribute('aria-current', String(+b.dataset.tab === tab)));
+        dialog.querySelectorAll('nav [data-tab]').forEach(b => b.setAttribute('aria-current', String(+b.dataset.tab === tab)));
         for (const el of panel.querySelectorAll('[data-field]')) {
             const { obj, key, redraw } = bindings[el.dataset.field];
             if (el.type === 'checkbox') el.checked = obj[key];
@@ -477,6 +481,7 @@ export function settingsPanel(settings, save, player) {
                 }
                 obj[key] = value;
                 if (tab === 3) clearPresetPreview();
+                if (tab === 6) $('#fv-reading-preview').textContent = pronunciationEntry(pronunciations).content;
                 if (obj === llm && key === 'model') {
                     for (const peer of panel.querySelectorAll('[data-field]')) {
                         if (peer !== el && bindings[peer.dataset.field].key === key) peer.value = value;
@@ -574,7 +579,7 @@ export function settingsPanel(settings, save, player) {
             case 'previewPreset': {
                 const out = $('#fv-preset-preview');
                 if (!out.hidden) return clearPresetPreview();
-                const messages = presetMessages(preset(), globalThis.SillyTavern.getContext());
+                const messages = presetMessages(preset(), globalThis.SillyTavern.getContext(), pronunciationEntry(pronunciations));
                 out.textContent = messages.map(m => '【' + m.role + '】\n' + m.content).join('\n\n');
                 out.hidden = false;
                 return;
@@ -658,11 +663,10 @@ export function settingsPanel(settings, save, player) {
                 list.splice(dest,0,...list.splice(i,1));
                 break;
             }
-            case 'previewReading':
             case 'preview': {
                 const out = $('#fv-output');
                 const sample = $('#fv-sample').value;
-                out.textContent = (action === 'previewReading' ? correctPronunciation(sample, pronunciations) : filterBody(sample, rules).text) || '（空）';
+                out.textContent = filterBody(sample, rules).text || '（空）';
                 out.hidden = false;
                 return;
             }
@@ -677,7 +681,7 @@ export function settingsPanel(settings, save, player) {
         save();
         layout();
         if (['voice','rule','entry','key','reading'].includes(action)) {
-            const cards = panel.querySelectorAll('article');
+            const cards = panel.querySelectorAll('article[data-i]');
             cards[cards.length-1]?.querySelector('input:not([type=checkbox])')?.focus();
         }
     }

@@ -109,7 +109,7 @@ function wav(value = 0) {
         });
         const loc = sel => page.locator(sel);
         const click = action => loc('[data-do="'+action+'"]').first().click();
-        const tab = i => loc('[data-tab="'+i+'"]').click();
+        const tab = i => loc('nav [data-tab="'+i+'"]').click();
         const keys = loc('.fv-secret input');
         const chat = () => page.evaluate(()=>ctx.chat[1].mes);
         const screenshot = async name => {
@@ -129,13 +129,21 @@ function wav(value = 0) {
         await click('reading');
         await loc('article input[placeholder="千早爱音"]').fill('愛音');
         await loc('article input[placeholder="ちはや あのん"]').fill('あのん');
-        await tab(0);
-        await tab(6);
-        await loc('#fv-sample').fill('[happy]愛音です！');
-        await click('previewReading');
-        assert.equal(await loc('#fv-output').textContent(),'[happy]あのんです！');
+        const header = '输出时，原对白中的内容必须严格遵循以下规则进行替换：';
+        const readingCard = loc('.fv-readings pre');
+        const readingPrompt = header + '\n愛音→あのん';
+        assert.equal(await loc('#fv-reading-preview').textContent(),readingPrompt);
+        await tab(3);
+        assert.equal(await readingCard.textContent(),readingPrompt);
+        assert.equal(await loc('.fv-readings [data-do], .fv-readings input').count(),0);
+        await loc('.fv-readings button').click();
+        await loc('article input[type=checkbox]').uncheck();
+        assert.equal(await loc('#fv-reading-preview').textContent(),header);
         await click('remove');
         assert.equal(await page.evaluate(()=>ctx.extensionSettings.stFishVoice.pronunciations.length),0);
+        await click('reading');
+        await loc('article input[placeholder="千早爱音"]').fill('愛音');
+        await loc('article input[placeholder="ちはや あのん"]').fill('あのん');
         await tab(1);
         await keys.first().fill('old');
         await loc('input[type=url]').fill('https://fish.test/relay');
@@ -181,10 +189,11 @@ function wav(value = 0) {
         await tab(3);
         await click('copy');
         await click('entry');
-        assert.equal(await loc('article').count(),4);
+        assert.equal(await loc('article[data-i]').count(),4);
+        assert.equal(await readingCard.textContent(),readingPrompt);
         await loc('article [data-do=up]').last().click();
         await loc('section select').first().selectOption('0');
-        assert.equal(await loc('article').count(),3);
+        assert.equal(await loc('article[data-i]').count(),3);
         const template = '{{user}} 向 {{char}} 说话，语气为 {{getvar::语气}}。{{persona}}';
         await loc('article textarea').first().fill(template);
         await page.evaluate(()=>{
@@ -194,6 +203,7 @@ function wav(value = 0) {
         await click('previewPreset');
         assert.ok((await loc('#fv-preset-preview').textContent()).includes('我 向 小雨 说话，语气为 温柔。<b>旅行者</b>'));
         assert.equal(await loc('#fv-preset-preview b').count(),0);
+        assert.ok((await loc('#fv-preset-preview').textContent()).endsWith(readingPrompt));
         assert.equal(prompts.length,0);
         assert.equal(await loc('article textarea').first().inputValue(),template);
         await click('previewPreset');
@@ -204,6 +214,10 @@ function wav(value = 0) {
         await loc('#fv-import').setInputFiles(await file.path());
         await page.waitForFunction(()=>ctx.extensionSettings.stFishVoice.presets.length===3);
         assert.equal(await loc('article textarea').first().inputValue(),template);
+        assert.equal(await readingCard.textContent(),readingPrompt);
+        await click('preset');
+        assert.equal(await readingCard.textContent(),readingPrompt);
+        await loc('section select').first().selectOption('2');
         await page.evaluate(()=>{ ctx.name1 = '新用户'; });
         await tab(4);
         await loc('#fv-sample').fill('<think>去掉</think>留下');
@@ -232,6 +246,7 @@ function wav(value = 0) {
         assert.equal(await play.count(),2);
         assert.equal(await loc('.mes_text q + .fv-play').count(),2);
         assert.equal(prompts[0].model,'second');
+        assert.deepEqual(prompts[0].messages.at(-2),{role:'system',content:readingPrompt});
         assert.equal(prompts[0].messages[0].content,'新用户 向 小雨 说话，语气为 温柔。<b>旅行者</b>');
         assert.equal(prompts[0].proxy_password,'modelkey');
         assert.ok(!prompts[0].messages.at(-1).content.includes('think'));

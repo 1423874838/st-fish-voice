@@ -57,7 +57,20 @@ const readMacros = new Set((
     'lastswipeid currentswipeid time date weekday isotime isodate idle_duration'
 ).split(' '));
 
-export function presetMessages(preset, context) {
+// Derived on every render and request. Keep the global dictionary out of
+// editable/exported presets and never expand host macros inside literal words.
+export function pronunciationEntry(entries = []) {
+    const lines = ['输出时，原对白中的内容必须严格遵循以下规则进行替换：'];
+    const field = value => String(value ?? '').replace(/[\r\n\u2028\u2029]+/g, ' ').trim();
+    for (const entry of entries) {
+        if (!entry || entry.enabled === false) continue;
+        const word = field(entry.word), reading = field(entry.reading);
+        if (word && reading) lines.push(word + '→' + reading);
+    }
+    return { role:'system', content:lines.join('\n'), hasRules:lines.length > 1 };
+}
+
+export function presetMessages(preset, context, readings = pronunciationEntry()) {
     const cache = new Map();
     function resolve(token, name, arg) {
         name = name.toLowerCase();
@@ -97,13 +110,19 @@ export function presetMessages(preset, context) {
         if (content.trim()) messages.push({role:entry.role, content});
     }
     if (!messages.length) throw Error('预设展开后没有有效内容，请检查启用的条目和变量值');
+    if (readings.hasRules) messages.push({ role:readings.role, content:readings.content });
     return messages;
 }
 
 export function messagesFor(settings, context, body) {
-    const messages = presetMessages(settings.presets[settings.preset], context);
+    const readings = pronunciationEntry(settings.pronunciations);
+    const messages = presetMessages(settings.presets[settings.preset], context, readings);
     const characters = settings.voices.map(v => v.name.trim()).filter(Boolean);
-    messages.push({ role: 'user', content: JSON.stringify({ 角色: context.name2, 用户: context.name1, 已知说话人: characters, 正文: body }) });
+    const input = { 角色: context.name2, 用户: context.name1, 已知说话人: characters };
+    if (readings.hasRules) {
+        input.读音修正范围 = '原词→读音规则仅用于 text 中的台词，优先于逐字保留要求。同词取首条，替换一次。quote 必须逐字保留正文原文，speaker 和语气标签不参与替换。';
+    }
+    messages.push({ role: 'user', content: JSON.stringify({ ...input, 正文: body }) });
     return messages;
 }
 

@@ -135,19 +135,3 @@ export async function joinSpeech(parts, load, rate, signal) {
     }
     return new Blob([wavHeader(size, rate), ...pcm], {type:'audio/wav'});
 }
-
-// Match the original speech once. A reading is never fed into another rule.
-export function correctPronunciation(text, entries = []) {
-    const words = new Map();
-    for (const entry of entries) {
-        const word = entry.word.trim(), reading = entry.reading.trim();
-        if (entry.enabled !== false && word && reading && !words.has(word)) words.set(word, reading);
-    }
-    if (!words.size) return text;
-    const alternatives = [...words.keys()].sort((a,b) => b.length - a.length)
-        .map(word => word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-    const pattern = new RegExp(alternatives.join('|'), 'gu');
-    // Preserve Fish emotion, pause and paired direction tags verbatim.
-    return text.split(/(\[[^\[\]\r\n]*\]|<\/?[^<>\r\n]+>)/gu)
-        .map((part,i) => i % 2 ? part : part.replace(pattern, word => words.get(word))).join('');
-}
